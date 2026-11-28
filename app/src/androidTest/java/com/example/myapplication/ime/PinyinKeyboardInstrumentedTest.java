@@ -1,0 +1,252 @@
+package com.example.myapplication.ime;
+
+import static org.junit.Assert.*;
+
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.app.UiAutomation;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Rect;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.view.ViewConfiguration;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import com.example.myapplication.MainActivity;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Assume;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
+@RunWith(AndroidJUnit4.class)
+public class PinyinKeyboardInstrumentedTest {
+    private final Instrumentation device = InstrumentationRegistry.getInstrumentation();
+    private UiAutomation ui;
+    private Activity activity;
+    private EditText editor;
+    private EditText other;
+    private static final String DELETE = "删除拼音或前一个字符";
+
+    @Before public void openEditor() {
+        Context context = device.getTargetContext();
+        String ime = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+        Assume.assumeTrue("设备需要选用 EmojiKing 键盘", ime != null && ime.startsWith(context.getPackageName() + "/"));
+        ui = device.getUiAutomation();
+        AccessibilityServiceInfo service = ui.getServiceInfo();
+        service.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+        ui.setServiceInfo(service);
+        activity = device.startActivitySync(new Intent(context, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        device.runOnMainSync(() -> {
+            LinearLayout form = new LinearLayout(activity);
+            form.setOrientation(LinearLayout.VERTICAL);
+            editor = new EditText(activity);
+            other = new EditText(activity);
+            form.addView(editor);
+            form.addView(other);
+            activity.setContentView(form);
+            editor.requestFocus();
+            keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
+        });
+        find(DELETE);
+    }
+
+    @After public void closeEditor() {
+        if (activity != null) device.runOnMainSync(() -> activity.finish());
+    }
+
+    private InputMethodManager keyboard() {
+        return (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+    }
+
+    private AccessibilityNodeInfo lookup(String description) {
+        for (AccessibilityWindowInfo window : ui.getWindows()) {
+            if (window.getType() != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue;
+            AccessibilityNodeInfo root = window.getRoot();
+            if (root == null) continue;
+            for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByText(description)) {
+                CharSequence name = node.getContentDescription();
+                if (name != null && (description.contentEquals(name) || name.toString().startsWith(description + "，"))) return node;
+            }
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo find(String description) {
+        long deadline = SystemClock.uptimeMillis() + 4000;
+        do {
+            AccessibilityNodeInfo node = lookup(description);
+            if (node != null) return node;
+            SystemClock.sleep(40);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("找不到按键 " + description);
+    }
+
+    private void click(String description) {
+        assertTrue(description, find(description).performAction(AccessibilityNodeInfo.ACTION_CLICK));
+        device.waitForIdleSync();
+    }
+
+    private void type(String pinyin) {
+        for (int i = 0; i < pinyin.length(); i++) click("输入字母" + pinyin.charAt(i));
+    }
+
+    private void word(String pinyin, String expected) {
+        type(pinyin);
+        click("选择候选词" + expected);
+    }
+
+    private void setText(String text) {
+        device.runOnMainSync(() -> {
+            editor.setText(text);
+            editor.setSelection(text.length());
+        });
+        device.waitForIdleSync();
+    }
+
+    private String text() {
+        String[] result = new String[1];
+        device.runOnMainSync(() -> result[0] = editor.getText().toString());
+        return result[0];
+    }
+
+    private void expect(String expected) {
+        for (int i = 0; i < 20 && !expected.equals(text()); i++) SystemClock.sleep(25);
+        assertEquals(expected, text());
+    }
+
+    private void inputMode(int type, int options) {
+        device.runOnMainSync(() -> {
+            editor.setInputType(type);
+            editor.setImeOptions(options);
+            keyboard().restartInput(editor);
+        });
+        SystemClock.sleep(150);
+    }
+
+    @Test public void sentenceNextWordAndEditorBoundaries() {
+        word("woshishi", "我试试");
+        expect("我试试");
+        click("输入逗号");
+        word("wo", "我");
+        click("收起联想词");
+        find("切换到表情图库");
+        expect("我试试，我");
+        click(DELETE);
+        word("wo", "我");
+        click("联想词试试");
+        expect("我试试，我试试");
+        word("wo", "我");
+        click("选择首个候选或输入空格");
+        expect("我试试，我试试我 ");
+        word("wo", "我");
+        type("nhao");
+        click("选择候选词你好");
+        expect("我试试，我试试我 我你好");
+        word("wo", "我");
+        find("联想词试试");
+        device.runOnMainSync(() -> editor.setSelection(0));
+        SystemClock.sleep(150);
+        assertNull(lookup("联想词试试"));
+
+        // 连续选词产生个人边，标点断开。用公开出边中没有的词检查隔离。
+        setText("");
+        word("wo", "我");
+        word("yinhang", "银行");
+        word("wo", "我");
+        find("联想词银行");
+        click("输入逗号");
+        word("yinyue", "音乐");
+        word("wo", "我");
+        assertNull(lookup("联想词音乐"));
+        inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        word("wo", "我");
+        find("联想词试试");
+        assertNull(lookup("联想词银行"));
+        word("yinyue", "音乐");
+        inputMode(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 0);
+        word("wo", "我");
+        assertNull(lookup("联想词试试"));
+        word("yinyue", "音乐");
+        inputMode(InputType.TYPE_CLASS_TEXT, 0);
+        word("wo", "我");
+        find("联想词银行");
+        assertNull(lookup("联想词音乐"));
+        device.runOnMainSync(() -> other.requestFocus());
+        SystemClock.sleep(150);
+        assertNull(lookup("联想词银行"));
+        assertNull(lookup("联想词试试"));
+    }
+
+    private void touch(long down, int action, Rect bounds) {
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                bounds.centerX(), bounds.centerY(), 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        try {
+            assertTrue(ui.injectInputEvent(event, true));
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private void hold(String key, int endAction, Runnable beforeRelease) {
+        Rect bounds = new Rect();
+        find(key).getBoundsInScreen(bounds);
+        long down = SystemClock.uptimeMillis();
+        touch(down, MotionEvent.ACTION_DOWN, bounds);
+        try {
+            SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 440);
+            if (beforeRelease != null) beforeRelease.run();
+        } finally {
+            touch(down, endAction, bounds);
+        }
+        String after = text();
+        SystemClock.sleep(200);
+        assertEquals(after, text());
+    }
+
+    @Test public void deleteRepeatsAndStopsAcrossPanels() {
+        setText("甲😀");
+        click(DELETE);
+        expect("甲");
+        setText("甲乙丙丁");
+        device.runOnMainSync(() -> editor.setSelection(1, 3));
+        click(DELETE);
+        expect("甲丁");
+        String initial = "abcdefghijklmnop";
+        setText(initial);
+        type("wos");
+        hold(DELETE, MotionEvent.ACTION_UP, null);
+        assertTrue(initial.startsWith(text()) && text().length() <= initial.length() - 1);
+        for (String panel : new String[]{"打开数字键盘", "打开符号面板"}) {
+            click(panel);
+            setText(initial);
+            hold(DELETE, MotionEvent.ACTION_CANCEL, null);
+            assertTrue(initial.startsWith(text()) && text().length() <= initial.length() - 3);
+            click("返回文字键盘");
+        }
+        setText("甲");
+        type("wos");
+        click("展开全部候选词");
+        hold("删除一个拼音字母", MotionEvent.ACTION_UP, null);
+        expect("甲");
+        setText(initial);
+        hold(DELETE, MotionEvent.ACTION_UP, () -> device.runOnMainSync(() -> {
+            other.setText("保留");
+            other.setSelection(2);
+            other.requestFocus();
+        }));
+        device.runOnMainSync(() -> assertEquals("保留", other.getText().toString()));
+    }
+}

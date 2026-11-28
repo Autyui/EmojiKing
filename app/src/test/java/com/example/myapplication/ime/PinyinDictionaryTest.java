@@ -11,6 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.HashSet;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -24,6 +27,9 @@ public class PinyinDictionaryTest {
         try (Reader reader = new InputStreamReader(
                 new FileInputStream("src/main/assets/pinyin.tsv"), StandardCharsets.UTF_8)) {
             publicDictionary = PinyinDictionary.read(reader, null);
+        }
+        try (Reader pairs = Files.newBufferedReader(Paths.get("src/main/assets/pinyin-pairs.tsv"))) {
+            publicDictionary.readPairs(pairs);
         }
     }
 
@@ -108,6 +114,52 @@ public class PinyinDictionaryTest {
                 "如\tru\t100\n人\tr\t90\n有\tu\t80\n较低\tna\t10\n最高\tni\t100\n次高\tning\t90\n"), null);
         assertEquals(Collections.singletonList("如"), dictionary.queryAll("ru"));
         assertEquals(Arrays.asList("最高", "次高"), dictionary.query("n", 2));
+    }
+
+    @Test
+    public void ranksSentencesAndMixedSpellingsWithBundledWords() {
+        String[][] cases = {{"woshishi", "我试试"}, {"nishishi", "你试试"}, {"woqushishi", "我去试试"},
+                {"nih", "你好"}, {"nhao", "你好"}, {"womenjt", "我们今天"},
+                {"wmjintian", "我们今天"}, {"woss", "我试试"}};
+        for (String[] example : cases) {
+            List<String> all = publicDictionary.queryAll(example[0]);
+            assertEquals(example[0], example[1], all.get(0));
+            assertEquals(all.size(), new HashSet<>(all).size());
+            assertEquals(all.subList(0, Math.min(15, all.size())), publicDictionary.query(example[0], 15));
+        }
+        assertEquals("试试", publicDictionary.queryAll("shishi", "我", false).get(0));
+        assertEquals("实施", publicDictionary.queryAll("shishi", "", false).get(0));
+    }
+
+    @Test
+    public void matchesWholeMixedInputAndLearnsOnlyAdjacentSubmissions() throws Exception {
+        PinyinDictionary d = PinyinDictionary.read(new StringReader(
+                "你\tni\t90\n好\thao\t60\n你好\tni hao\t110\n我\two\t120\n试试\tshi shi\t60\n"), null);
+        d.readPairs(new StringReader("我\t试试\n"));
+        assertTrue(d.queryAll("nhaox").isEmpty());
+        assertTrue(d.queryAll("woshishi").contains("我试试"));
+        assertEquals("试试", d.selected("woshishi", "我试试", "", true));
+        assertEquals("我试试", d.query("woshishi", 1).get(0));
+        assertTrue(d.following("试试", true).isEmpty());
+        for (int i = 0; i <= PinyinDictionary.HISTORY_LIMIT; i++) d.selected("", "词" + i, "我", true);
+        assertEquals("词256", d.following("我", true).get(0));
+        assertFalse(d.following("我", true).contains("词0"));
+        assertTrue(d.following("词256", true).isEmpty());
+        assertEquals(Collections.singletonList("试试"), d.following("我", false));
+        d.selected("", "未记录", "我", false);
+        assertFalse(d.following("我", true).contains("未记录"));
+        assertTrue(d.following("我", true).contains("试试"));
+    }
+
+    @Test
+    public void bundledAssociationEndpointsExistInTheDictionary() throws Exception {
+        HashSet<String> words = new HashSet<>();
+        for (String row : Files.readAllLines(Paths.get("src/main/assets/pinyin.tsv"))) {
+            words.add(row.substring(0, row.indexOf('\t')));
+        }
+        for (String row : Files.readAllLines(Paths.get("src/main/assets/pinyin-pairs.tsv"))) {
+            for (String word : row.split("\t", -1)) assertTrue(word, words.contains(word));
+        }
     }
 
     private static PinyinDictionary homophones() throws Exception {
