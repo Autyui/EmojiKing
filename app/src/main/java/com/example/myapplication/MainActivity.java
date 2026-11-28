@@ -981,13 +981,14 @@ public class MainActivity extends AppCompatActivity {
             try {
                 List<Uri> sources = EmojiFileStore.listImageDocuments(this, treeUri);
                 if (sources.isEmpty()) {
-                    throw new IOException("所选目录中没有可导入的图片");
+                    showImportMessage("所选目录中没有可导入的图片，请选择其他目录");
+                    return;
                 }
                 showImportResult(
                         EmojiFileStore.importImages(this, sources, packId),
                         packId);
             } catch (Exception exception) {
-                showImportFailure(exception);
+                showImportMessage("导入失败：" + readableMessage(exception));
             }
         });
     }
@@ -1000,7 +1001,7 @@ public class MainActivity extends AppCompatActivity {
             try {
                 showImportResult(EmojiFileStore.importImages(this, sources, packId), packId);
             } catch (Exception exception) {
-                showImportFailure(exception);
+                showImportMessage("导入失败：" + readableMessage(exception));
             }
         });
     }
@@ -1013,25 +1014,25 @@ public class MainActivity extends AppCompatActivity {
             }
             setImportBusy(false, null);
             reloadCatalog(selectedGalleryId, packId);
+            List<EmojiFileStore.ImportFailure> failures = result.getFailures();
             String message = "已导入 " + result.getImportedCount()
                     + "，重复 " + result.getDuplicateCount()
-                    + "，失败 " + result.getFailures().size();
-            if (!result.getFailures().isEmpty()) {
-                EmojiFileStore.ImportFailure failure = result.getFailures().get(0);
+                    + "，失败 " + failures.size();
+            if (!failures.isEmpty()) {
+                EmojiFileStore.ImportFailure failure = failures.get(0);
                 message += "\n" + failure.getDisplayName() + "：" + failure.getReason();
             }
             Toast.makeText(this, message, Toast.LENGTH_LONG).show();
         });
     }
 
-// 方法作用：显示或打开对应的交互界面（showImportFailure）。
-    private void showImportFailure(Exception exception) {
+    private void showImportMessage(String message) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) {
                 return;
             }
             setImportBusy(false, null);
-            operationFailed("导入失败", exception);
+            toast(message);
         });
     }
 

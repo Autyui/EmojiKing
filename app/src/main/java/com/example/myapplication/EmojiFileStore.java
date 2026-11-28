@@ -11,6 +11,7 @@ import android.graphics.Paint;
 import android.net.Uri;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.util.Log;
 
 import com.example.myapplication.catalog.EmojiCatalog;
 import com.example.myapplication.catalog.LocalEmojiCatalogRepository;
@@ -34,6 +35,7 @@ public final class EmojiFileStore {
     private static final int MAX_TREE_DOCUMENTS = 2_000;
     private static final String DIRECTORY = "emoji";
     private static final String FILE_PREFIX = "current.";
+    private static final String IMPORT_TAG = "Import";
     private static LocalEmojiCatalogRepository sharedRepository;
     private static String sharedRepositoryRoot;
 
@@ -128,10 +130,10 @@ public final class EmojiFileStore {
                 sources,
                 LocalEmojiCatalogRepository.DEFAULT_PACK_ID);
         if (result.getImportedCount() == 0) {
-            String reason = result.getFailures().isEmpty()
-                    ? "The selected image is already in the catalog"
-                    : result.getFailures().get(0).getReason();
-            throw new IOException(reason);
+            if (!result.failures.isEmpty()) {
+                throw result.failures.get(0).error;
+            }
+            throw new IOException("所选图片已在表情包中");
         }
         return result.getLastImported().getFile();
     }
@@ -141,11 +143,16 @@ public final class EmojiFileStore {
             Context context,
             List<Uri> sources,
             String packId) throws IOException {
-        if (sources == null || sources.isEmpty()) {
-            throw new IOException("No image documents were selected");
+        LocalEmojiCatalogRepository repository;
+        try {
+            if (sources == null || sources.isEmpty()) {
+                throw new ImportException("importImages", Problem.NO_SELECTION);
+            }
+            repository = importRepository(context);
+        } catch (ImportException error) {
+            error.log(Log.ERROR, packId);
+            throw error;
         }
-        ensureCatalog(context);
-        LocalEmojiCatalogRepository repository = repository(context);
         int imported = 0;
         int duplicate = 0;
         LocalEmojiCatalogRepository.StoredEmoji lastImported = null;
@@ -154,24 +161,18 @@ public final class EmojiFileStore {
         for (Uri source : sources) {
             String displayName = queryDisplayName(context.getContentResolver(), source);
             try {
-                PreparedImage prepared = prepareImage(context, source, displayName);
-                try {
-                    LocalEmojiCatalogRepository.ImportResult result = repository.importEmoji(
-                            packId,
-                            prepared.file,
-                            prepared.displayName,
-                            prepared.mimeType);
-                    if (result.isDuplicate()) {
-                        duplicate++;
-                    } else {
-                        imported++;
-                        lastImported = result.getEmoji();
-                    }
-                } finally {
-                    prepared.file.delete();
+                LocalEmojiCatalogRepository.ImportResult result =
+                        importDocument(context, source, displayName, packId, repository);
+                if (result.isDuplicate()) {
+                    duplicate++;
+                } else {
+                    imported++;
+                    lastImported = result.getEmoji();
                 }
             } catch (IOException | RuntimeException exception) {
-                failures.add(new ImportFailure(displayName, readableReason(exception)));
+                ImportException error = ImportException.from("copyDocument", Problem.IO, exception);
+                error.log(Log.WARN, packId);
+                failures.add(new ImportFailure(displayName, error));
             }
         }
         return new BatchImportResult(imported, duplicate, failures, lastImported);
@@ -183,36 +184,67 @@ public final class EmojiFileStore {
             File source,
             String displayName,
             String packId) throws IOException {
-        if (source == null || !source.isFile() || source.length() <= 0) {
-            throw new IOException("待导入图片不存在");
+        if (source == null) {
+            throw new ImportException("importFile", Problem.NO_SELECTION);
         }
-        if (source.length() > MAX_IMAGE_BYTES) {
-            throw new IOException("图片超过 20 MiB 限制");
+        if (!source.isFile()) {
+            Problem problem = source.exists() ? Problem.INVALID_IMAGE : Problem.MISSING_FILE;
+            throw new ImportException("importFile", problem);
         }
-        ensureCatalog(context);
-        ImageInfo info = inspectImage(source);
-        return repository(context).importEmoji(
-                packId,
-                source,
-                normalizeDisplayName(displayName, info.mimeType),
-                info.mimeType);
+        long size = source.length();
+        if (size == 0) {
+            throw new ImportException("inspectImage", Problem.INVALID_IMAGE);
+        }
+        if (size > MAX_IMAGE_BYTES) {
+            throw new ImportException("importFile", Problem.BYTE_LIMIT);
+        }
+        return importLocalImage(importRepository(context), source, displayName, packId);
+    }
+
+    private static LocalEmojiCatalogRepository importRepository(Context context)
+            throws ImportException {
+        try {
+            ensureCatalog(context);
+            return repository(context);
+        } catch (RuntimeException exception) {
+            throw ImportException.from("initializeCatalog", Problem.CATALOG, exception);
+        }
+    }
+
+    private static LocalEmojiCatalogRepository.ImportResult importLocalImage(
+            LocalEmojiCatalogRepository repository, File source, String displayName, String packId)
+            throws ImportException {
+        String mimeType = inspectImage(source);
+        try {
+            return repository.importEmoji(
+                    packId, source, normalizeDisplayName(displayName, mimeType), mimeType);
+        } catch (IOException | RuntimeException exception) {
+            throw ImportException.from("importEmoji", Problem.CATALOG, exception);
+        }
     }
 
 // 方法作用：处理 listImageDocuments 对应的输入并返回或更新相关结果（listImageDocuments）。
     public static List<Uri> listImageDocuments(Context context, Uri treeUri) throws IOException {
-        if (treeUri == null) {
-            throw new IOException("The selected directory authorization is invalid");
-        }
-        List<Uri> result = new ArrayList<>();
-        Set<String> visited = new HashSet<>();
-        String rootId;
+        String operation = "listImageDocuments";
         try {
-            rootId = DocumentsContract.getTreeDocumentId(treeUri);
-        } catch (RuntimeException exception) {
-            throw new IOException("The selected directory authorization is invalid", exception);
+            if (treeUri == null) {
+                throw new ImportException(operation, Problem.INVALID_TREE);
+            }
+            String rootId;
+            try {
+                rootId = DocumentsContract.getTreeDocumentId(treeUri);
+            } catch (IllegalArgumentException exception) {
+                throw ImportException.from(operation, Problem.INVALID_TREE, exception);
+            }
+            List<Uri> result = new ArrayList<>();
+            collectImageDocuments(
+                    context.getContentResolver(), treeUri, rootId, result, new HashSet<>());
+            return result;
+        } catch (IOException | RuntimeException exception) {
+            ImportException error = ImportException.from(operation, Problem.DIRECTORY_IO, exception);
+            error.log(Log.ERROR, null);
+            throw error;
         }
-        collectImageDocuments(context.getContentResolver(), treeUri, rootId, result, visited);
-        return result;
     }
 
 // 方法作用：创建并返回新的业务对象或界面对象（createPack）。
@@ -331,18 +363,19 @@ public final class EmojiFileStore {
         getCurrentEmoji(context);
     }
 
-// 方法作用：复制、校验并准备待导入的图片文件（prepareImage）。
-    private static PreparedImage prepareImage(
+    private static LocalEmojiCatalogRepository.ImportResult importDocument(
             Context context,
             Uri source,
-            String displayName) throws IOException {
+            String displayName,
+            String packId,
+            LocalEmojiCatalogRepository repository) throws IOException {
         if (source == null) {
-            throw new IOException("The image URI is missing");
+            throw new ImportException("openDocument", Problem.NO_SELECTION);
         }
         ContentResolver resolver = context.getContentResolver();
         long declaredSize = querySize(resolver, source);
         if (declaredSize > MAX_IMAGE_BYTES) {
-            throw new IOException("Image exceeds the 20 MiB limit");
+            throw new ImportException("copyDocument", Problem.BYTE_LIMIT);
         }
 
         File stagingDirectory = new File(context.getCacheDir(), "emoji-import");
@@ -352,12 +385,9 @@ public final class EmojiFileStore {
         File staged = File.createTempFile("document-", ".image", stagingDirectory);
         try {
             copyDocument(resolver, source, staged);
-            ImageInfo info = inspectImage(staged);
-            String normalizedName = normalizeDisplayName(displayName, info.mimeType);
-            return new PreparedImage(staged, normalizedName, info.mimeType);
-        } catch (IOException | RuntimeException exception) {
+            return importLocalImage(repository, staged, displayName, packId);
+        } finally {
             staged.delete();
-            throw exception;
         }
     }
 
@@ -365,17 +395,14 @@ public final class EmojiFileStore {
     private static void copyDocument(ContentResolver resolver, Uri source, File destination)
             throws IOException {
         long total = 0;
-        try (InputStream input = resolver.openInputStream(source);
+        try (InputStream input = openDocument(resolver, source);
              FileOutputStream output = new FileOutputStream(destination)) {
-            if (input == null) {
-                throw new IOException("The selected document cannot be opened");
-            }
             byte[] buffer = new byte[16 * 1024];
             int read;
             while ((read = input.read(buffer)) != -1) {
                 total += read;
                 if (total > MAX_IMAGE_BYTES) {
-                    throw new IOException("Image exceeds the 20 MiB limit");
+                    throw new ImportException("copyDocument", Problem.BYTE_LIMIT);
                 }
                 output.write(buffer, 0, read);
             }
@@ -383,24 +410,39 @@ public final class EmojiFileStore {
             output.getFD().sync();
         }
         if (total == 0) {
-            throw new IOException("The selected image is empty");
+            throw new ImportException("inspectImage", Problem.INVALID_IMAGE);
         }
     }
 
-// 方法作用：读取图片尺寸和 MIME 类型等元数据（inspectImage）。
-    private static ImageInfo inspectImage(File file) throws IOException {
+    private static InputStream openDocument(ContentResolver resolver, Uri source) throws ImportException {
+        try {
+            InputStream input = resolver.openInputStream(source);
+            if (input == null) {
+                throw new ImportException("openDocument", Problem.IO);
+            }
+            return input;
+        } catch (IOException | RuntimeException exception) {
+            throw ImportException.from("openDocument", Problem.IO, exception);
+        }
+    }
+
+    private static String inspectImage(File file) throws ImportException {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        try {
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+        } catch (RuntimeException exception) {
+            throw ImportException.from("inspectImage", Problem.IO, exception);
+        }
         String mimeType = normalizeDecodedMime(bounds.outMimeType);
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || mimeType == null) {
-            throw new IOException("The selected document is not a decodable image");
+            throw new ImportException("inspectImage", Problem.INVALID_IMAGE);
         }
         long pixels = (long) bounds.outWidth * (long) bounds.outHeight;
         if (pixels > MAX_IMAGE_PIXELS) {
-            throw new IOException("Image exceeds the 40 megapixel limit");
+            throw new ImportException("inspectImage", Problem.PIXEL_LIMIT);
         }
-        return new ImageInfo(bounds.outWidth, bounds.outHeight, mimeType);
+        return mimeType;
     }
 
 // 方法作用：清理并规范化输入值（normalizeDecodedMime）。
@@ -480,9 +522,6 @@ public final class EmojiFileStore {
 
 // 方法作用：根据输入条件查询并返回匹配结果（querySize）。
     private static long querySize(ContentResolver resolver, Uri source) {
-        if (source == null) {
-            return -1;
-        }
         try (Cursor cursor = resolver.query(
                 source,
                 new String[]{OpenableColumns.SIZE},
@@ -512,7 +551,7 @@ public final class EmojiFileStore {
             return;
         }
         if (visited.size() > MAX_TREE_DOCUMENTS) {
-            throw new IOException("The selected directory contains too many documents");
+            throw new ImportException("listImageDocuments", Problem.DIRECTORY_LIMIT);
         }
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
                 treeUri,
@@ -539,19 +578,7 @@ public final class EmojiFileStore {
                     result.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId));
                 }
             }
-        } catch (SecurityException exception) {
-            throw new IOException("The selected directory authorization has expired", exception);
-        } catch (RuntimeException exception) {
-            throw new IOException("The selected directory cannot be read", exception);
         }
-    }
-
-// 方法作用：从输入源读取并转换数据（readableReason）。
-    private static String readableReason(Exception exception) {
-        String message = exception.getMessage();
-        return message == null || message.trim().isEmpty()
-                ? "Unknown import error"
-                : message.trim();
     }
 
 // 方法作用：读取并返回持久化或运行时状态（getDirectory）。
@@ -601,43 +628,77 @@ public final class EmojiFileStore {
         return destination;
     }
 
-// 类作用：定义 PreparedImage，承载所在模块的主要职责。
-    private static final class PreparedImage {
-        private final File file;
-        private final String displayName;
-        private final String mimeType;
+    enum Problem {
+        NO_SELECTION("输入无效", "请选择要导入的图片"),
+        INVALID_IMAGE("输入无效", "请重新选择可读取的 PNG、JPEG、WebP 或 GIF 图片"),
+        INVALID_TREE("输入无效", "请通过系统选择器重新选择目录"),
+        PERMISSION("授权不足", "请在系统选择器中重新授权"),
+        MISSING_FILE("资源缺失", "请重新选择存在的图片文件"),
+        BYTE_LIMIT("大小限制", "请选择不超过 20 MiB 的图片"),
+        PIXEL_LIMIT("像素限制", "请选择不超过 4000 万像素的图片"),
+        DIRECTORY_LIMIT("目录限制", "请选择包含较少子目录的目录"),
+        DIRECTORY_IO("读写失败", "请确认目录可访问后重试"),
+        IO("读写失败", "请检查图片访问权限和可用存储空间后重试"),
+        CATALOG("图库操作失败", "请重新打开图库并确认目标表情包可用");
 
-// 方法作用：初始化 PreparedImage 对象并建立其运行所需状态。
-        private PreparedImage(File file, String displayName, String mimeType) {
-            this.file = file;
-            this.displayName = displayName;
-            this.mimeType = mimeType;
+        final String category;
+        final String hint;
+
+        Problem(String category, String hint) {
+            this.category = category;
+            this.hint = hint;
         }
     }
 
-// 类作用：定义 ImageInfo，承载所在模块的主要职责。
-    private static final class ImageInfo {
-        private final int width;
-        private final int height;
-        private final String mimeType;
+    static final class ImportException extends IOException {
+        final Problem problem;
+        private final String operation;
 
-// 方法作用：初始化 ImageInfo 对象并建立其运行所需状态。
-        private ImageInfo(int width, int height, String mimeType) {
-            this.width = width;
-            this.height = height;
-            this.mimeType = mimeType;
+        private ImportException(String operation, Problem problem) {
+            this(operation, problem, null);
+        }
+
+        private ImportException(String operation, Problem problem, Throwable cause) {
+            super(problem.category + "，" + problem.hint, cause);
+            this.operation = operation;
+            this.problem = problem;
+        }
+
+        static ImportException from(String operation, Problem fallback, Exception exception) {
+            if (exception instanceof ImportException) {
+                return (ImportException) exception;
+            }
+            for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+                if (cause instanceof SecurityException) {
+                    return new ImportException(operation, Problem.PERMISSION, exception);
+                }
+            }
+            return new ImportException(operation, fallback, exception);
+        }
+
+        private void log(int priority, String packId) {
+            StringBuilder summary = new StringBuilder(operation)
+                    .append(" reason=").append(problem.category);
+            if (packId != null && packId.matches("pack-(?:default|[0-9a-fA-F-]{36})")) {
+                summary.append(" packId=").append(packId);
+            }
+            summary.append(" types=").append(getClass().getSimpleName());
+            for (Throwable cause = getCause(); cause != null; cause = cause.getCause()) {
+                summary.append('/').append(cause.getClass().getSimpleName());
+            }
+            Log.println(priority, IMPORT_TAG, summary.toString());
         }
     }
 
 // 类作用：定义 ImportFailure，承载所在模块的主要职责。
     public static final class ImportFailure {
         private final String displayName;
-        private final String reason;
+        private final ImportException error;
 
 // 方法作用：初始化 ImportFailure 对象并建立其运行所需状态。
-        private ImportFailure(String displayName, String reason) {
+        private ImportFailure(String displayName, ImportException error) {
             this.displayName = displayName;
-            this.reason = reason;
+            this.error = error;
         }
 
 // 方法作用：读取并返回持久化或运行时状态（getDisplayName）。
@@ -647,7 +708,7 @@ public final class EmojiFileStore {
 
 // 方法作用：读取并返回持久化或运行时状态（getReason）。
         public String getReason() {
-            return reason;
+            return error.getMessage();
         }
     }
 

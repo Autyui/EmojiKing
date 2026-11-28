@@ -1,114 +1,121 @@
 package com.example.myapplication.ime;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.FileInputStream;
+import java.io.InputStreamReader;
+import java.io.Reader;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-// 类作用：定义 PinyinDictionaryTest，承载所在模块的主要职责。
 public class PinyinDictionaryTest {
-// 方法作用：处理 splitsContinuousPinyinIntoSyllables 对应的输入并返回或更新相关结果（splitsContinuousPinyinIntoSyllables）。
-    @Test
-    public void splitsContinuousPinyinIntoSyllables() {
-        assertEquals(
-                Arrays.asList("ni", "hao"),
-                PinyinDictionary.splitSyllables(
-                        "nihao", new HashSet<>(Arrays.asList("ni", "hao", "ma"))));
+    private static PinyinDictionary publicDictionary;
+
+    @BeforeClass
+    public static void loadBundledWords() throws Exception {
+        try (Reader reader = new InputStreamReader(
+                new FileInputStream("src/main/assets/pinyin.tsv"), StandardCharsets.UTF_8)) {
+            publicDictionary = PinyinDictionary.read(reader, null);
+        }
     }
 
-// 方法作用：处理 prefersTheFewestSyllablesForAmbiguousInput 对应的输入并返回或更新相关结果（prefersTheFewestSyllablesForAmbiguousInput）。
     @Test
-    public void prefersTheFewestSyllablesForAmbiguousInput() {
-        assertEquals(
-                Arrays.asList("xian"),
-                PinyinDictionary.splitSyllables(
-                        "xian", new HashSet<>(Arrays.asList("xi", "an", "xian"))));
+    public void fullPinyinUsesPublicFrequencyAndPhrasePronunciation() {
+        assertFirst("ni", "你");
+        assertFirst("nihao", "你好");
+        assertFirst("xiexie", "谢谢");
+        assertFirst("shijian", "时间");
+        assertFirst("meiguanxi", "没关系");
+        assertFirst("yinhang", "银行");
+        assertFirst("yinyue", "音乐");
+        assertFirst("weixin", "微信");
+        assertEquals(publicDictionary.query("lv", 15), publicDictionary.query("lü", 15));
+        assertTrue(publicDictionary.query("niha", 15).contains("你好"));
     }
 
-// 方法作用：处理 incompletePinyinDoesNotProduceAFalseSegmentation 对应的输入并返回或更新相关结果（incompletePinyinDoesNotProduceAFalseSegmentation）。
     @Test
-    public void incompletePinyinDoesNotProduceAFalseSegmentation() {
-        assertTrue(PinyinDictionary.splitSyllables(
-                "niha", new HashSet<>(Arrays.asList("ni", "hao"))).isEmpty());
+    public void composesPreviouslyUnlistedSentencesFromWords() {
+        assertFirst("womenjintianyiqichifan", "我们今天一起吃饭");
+        assertFirst("womashangdaole", "我马上到了");
+        assertFirst("mingtianjian", "明天见");
+        assertTrue(publicDictionary.queryAll("womenjintianyiqichifan").size() > 1);
     }
 
-// 方法作用：处理 prefixQueryKeepsOnlyTheHighestRankedCandidates 对应的输入并返回或更新相关结果（prefixQueryKeepsOnlyTheHighestRankedCandidates）。
     @Test
-    public void prefixQueryKeepsOnlyTheHighestRankedCandidates() {
-        Map<String, List<PinyinDictionary.Entry>> entries = new HashMap<>();
-        entries.put("na", Collections.singletonList(entry("较低", 10)));
-        entries.put("ni", Collections.singletonList(entry("最高", 100)));
-        entries.put("ning", Collections.singletonList(entry("次高", 90)));
-        PinyinDictionary dictionary = dictionary(entries);
+    public void initialsFindWordsAndCanComposeMultipleWords() {
+        assertFirst("nh", "你好");
+        assertFirst("wm", "我们");
+        assertFirst("sj", "时间");
+        assertFirst("ewm", "二维码");
+        assertTrue(publicDictionary.query("wx", 15).contains("微信"));
+        assertFirst("wmjtyqcf", "我们今天一起吃饭");
+    }
 
+    @Test
+    public void recentChoiceOverridesFrequencyOnlyForThatInput() throws Exception {
+        PinyinDictionary dictionary = homophones();
+        assertEquals("时间", dictionary.query("shijian", 1).get(0));
+        dictionary.recordSelection("shijian", "事件");
+        dictionary.recordSelection("shijian", "实践");
+        assertEquals(Arrays.asList("实践", "事件", "时间"), dictionary.query("shijian", 3));
+        assertEquals("时间", dictionary.query("sj", 1).get(0));
+        dictionary.recordSelection("shijian", "事件");
+        assertEquals(Arrays.asList("事件", "实践", "时间"), dictionary.queryAll("shijian"));
+        dictionary.recordSelection("sj", "实践");
+        assertEquals("实践", dictionary.query("sj", 1).get(0));
+        assertEquals("事件", dictionary.query("shijian", 1).get(0));
+    }
+
+    @Test
+    public void usageEvictsLeastRecentlySelectedAndRetainsDictionaryWord() throws Exception {
+        StringBuilder rows = new StringBuilder();
+        for (int i = 0; i <= PinyinDictionary.HISTORY_LIMIT; i++) {
+            rows.append("候选").append(i).append("\tshi jian\t").append(1000 - i).append('\n');
+        }
+        PinyinDictionary dictionary = PinyinDictionary.read(new StringReader(rows.toString()), null);
+        for (int i = 0; i < PinyinDictionary.HISTORY_LIMIT; i++) {
+            dictionary.recordSelection("sj", "候选" + i);
+        }
+        dictionary.recordSelection("sj", "候选0");
+        dictionary.recordSelection("sj", "候选" + PinyinDictionary.HISTORY_LIMIT);
+        List<String> all = dictionary.queryAll("sj");
+        assertEquals(PinyinDictionary.HISTORY_LIMIT + 1, all.size());
+        assertEquals("候选0", all.get(1));
+        assertEquals("候选1", all.get(all.size() - 1));
+    }
+
+    @Test
+    public void expandedListStartsWithTheSameFifteenCandidates() {
+        List<String> all = publicDictionary.queryAll("shi");
+        assertTrue(all.size() > 15);
+        assertEquals(all.subList(0, 15), publicDictionary.query("shi", 15));
+        assertFalse(publicDictionary.isEmpty());
+        assertTrue(publicDictionary.query("", 15).isEmpty());
+        assertTrue(publicDictionary.query("ni", 0).isEmpty());
+    }
+
+    @Test
+    public void completeSyllablesAndIncompletePrefixesKeepTheirOwnMatches() throws Exception {
+        PinyinDictionary dictionary = PinyinDictionary.read(new StringReader(
+                "如\tru\t100\n人\tr\t90\n有\tu\t80\n较低\tna\t10\n最高\tni\t100\n次高\tning\t90\n"), null);
+        assertEquals(Collections.singletonList("如"), dictionary.queryAll("ru"));
         assertEquals(Arrays.asList("最高", "次高"), dictionary.query("n", 2));
     }
 
-// 方法作用：处理 learnedCandidateMovesAheadAfterCachedQuery 对应的输入并返回或更新相关结果（learnedCandidateMovesAheadAfterCachedQuery）。
-    @Test
-    public void learnedCandidateMovesAheadAfterCachedQuery() {
-        Map<String, List<PinyinDictionary.Entry>> entries = new HashMap<>();
-        entries.put("ni", Arrays.asList(entry("常用", 100), entry("学习", 1)));
-        PinyinDictionary dictionary = dictionary(entries);
-
-        assertEquals(Arrays.asList("常用", "学习"), dictionary.query("ni", 2));
-
-        dictionary.recordSelection("学习");
-
-        assertEquals(Arrays.asList("学习", "常用"), dictionary.query("ni", 2));
+    private static PinyinDictionary homophones() throws Exception {
+        return PinyinDictionary.read(new StringReader(
+                "时间\tshi jian\t90\n事件\tshi jian\t50\n实践\tshi jian\t10\n"), null);
     }
 
-// 方法作用：处理 completeSyllableDoesNotMergeSeparateLetterEntries 对应的输入并返回或更新相关结果（completeSyllableDoesNotMergeSeparateLetterEntries）。
-    @Test
-    public void completeSyllableDoesNotMergeSeparateLetterEntries() {
-        Map<String, List<PinyinDictionary.Entry>> entries = new HashMap<>();
-        entries.put("ru", Collections.singletonList(entry("如", 100)));
-        entries.put("r", Collections.singletonList(entry("人", 90)));
-        entries.put("u", Collections.singletonList(entry("有", 80)));
-        PinyinDictionary dictionary = dictionary(entries);
-
-        assertEquals(Collections.singletonList("如"), dictionary.query("ru", 15));
-        assertEquals(Collections.singletonList("如"), dictionary.queryAll("ru"));
-    }
-
-// 方法作用：根据输入条件查询并返回匹配结果（queryCanReturnFifteenCandidates）。
-    @Test
-    public void queryCanReturnFifteenCandidates() {
-        Map<String, List<PinyinDictionary.Entry>> entries = new HashMap<>();
-        List<PinyinDictionary.Entry> candidates = new java.util.ArrayList<>();
-        for (int index = 0; index < 20; index++) {
-            candidates.add(entry("候选" + index, 100 - index));
-        }
-        entries.put("houxuan", candidates);
-
-        PinyinDictionary dictionary = dictionary(entries);
-
-        assertEquals(15, dictionary.query("houxuan", 15).size());
-        assertEquals(20, dictionary.queryAll("houxuan").size());
-        assertEquals(
-                dictionary.query("houxuan", 15),
-                dictionary.queryAll("houxuan").subList(0, 15));
-    }
-
-// 方法作用：处理 dictionary 对应的输入并返回或更新相关结果（dictionary）。
-    private static PinyinDictionary dictionary(
-            Map<String, List<PinyinDictionary.Entry>> entries) {
-        return new PinyinDictionary(
-                entries,
-                entries.keySet(),
-                null,
-                Collections.emptyMap());
-    }
-
-// 方法作用：处理 entry 对应的输入并返回或更新相关结果（entry）。
-    private static PinyinDictionary.Entry entry(String text, long weight) {
-        return new PinyinDictionary.Entry(text, weight);
+    private static void assertFirst(String spelling, String expected) {
+        assertEquals(spelling, expected, publicDictionary.query(spelling, 1).get(0));
     }
 }

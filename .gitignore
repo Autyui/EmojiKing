@@ -15,6 +15,7 @@ captures/
 *.dex
 *.class
 /app/release/
+/restrict
 
 # Machine-local SDK, signing, and service configuration
 local.properties

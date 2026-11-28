@@ -10,6 +10,7 @@ import android.inputmethodservice.InputMethodService;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -924,11 +925,9 @@ public class EmojiInputMethodService extends InputMethodService {
 // 方法作用：把文本或富内容提交到当前输入连接（commitCandidate）。
     private void commitCandidate(String candidate) {
         InputConnection connection = getCurrentInputConnection();
-        if (connection != null) {
-            connection.commitText(candidate, 1);
-        }
-        if (pinyinDictionary != null) {
-            pinyinDictionary.recordSelection(candidate);
+        if (connection != null && connection.commitText(candidate, 1)
+                && pinyinDictionary != null && allowsLearning(getCurrentInputEditorInfo())) {
+            pinyinDictionary.recordSelection(pinyinBuffer.toString(), candidate);
         }
         chooseFirstPending = false;
         if (candidateExpanded) {
@@ -936,6 +935,17 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         pinyinBuffer.setLength(0);
         renderCandidates();
+    }
+
+    private static boolean allowsLearning(EditorInfo editor) {
+        if (editor == null || (editor.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0) {
+            return false;
+        }
+        int field = editor.inputType & (InputType.TYPE_MASK_CLASS | InputType.TYPE_MASK_VARIATION);
+        return field != (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                && field != (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                && field != (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
+                && field != (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
     }
 
 // 方法作用：把文本或富内容提交到当前输入连接（commitPinyin）。
