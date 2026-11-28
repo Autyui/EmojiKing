@@ -1,17 +1,24 @@
 package com.example.myapplication.ime;
 
 import android.content.ClipDescription;
-import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.inputmethodservice.InputMethodService;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.RelativeSizeSpan;
+import android.text.style.StyleSpan;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -40,29 +47,39 @@ import com.example.myapplication.EmojiSelectionStore;
 import com.example.myapplication.ImageShareSender;
 import com.example.myapplication.KeyboardBackgroundStore;
 import com.example.myapplication.R;
+import com.example.myapplication.UiSupport;
 import com.example.myapplication.catalog.EmojiCatalog;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-
-/** 大部分的面板功能实现，包含正常的“富文本”发送通道*/
+/** 输入法核心服务：参考搜狗/百度 26 键、分离式拼音候选条、三栏数字盘及分类符号面板。 */
 public class EmojiInputMethodService extends InputMethodService {
     private static final int CANDIDATE_LIMIT = 15;
-    private static final int EXPANDED_CANDIDATE_COLUMNS = 3;
-    private static final int INPUT_HEIGHT_DP = 304;
+    private static final int INPUT_HEIGHT_DP = 312;
     private static final int TOOLBAR_HEIGHT_DP = 46;
-    private static final int LETTER_AREA_HEIGHT_DP = 196;
-    private static final int CONTROL_ROW_HEIGHT_DP = 62;
+    private static final int PINYIN_FLOAT_DP = 26;
+    private static final String[] SYMBOL_CATEGORY_NAMES = {"常用", "中文", "英文", "特殊"};
+    private static final String[][] SYMBOL_CATEGORY_ROWS = {
+            {"，。？！：；“”", "、…（）【】《》", "@#%¥&*+-"},
+            {"，。！？：；‘’", "“”（）【】《》", "、·…—～￥"},
+            {",.!?:;'\"", "()[]{}<>", "@#$%^&*_"},
+            {"+-=*/\\|~", "`^°±×÷≠≤", "≥∞√€£¢§¶"}
+    };
 
     private LinearLayout keyboardSurface;
+    private LinearLayout pinyinFloatBar;
     private LinearLayout toolbar;
-    private LinearLayout toolbarBody;
+    private LinearLayout idleBar;
+    private LinearLayout candidateBar;
     private LinearLayout contentContainer;
     private ImageView keyboardBackground;
     private Button modeSwitch;
+    private Button hideButton;
+    private Button idleModeChip;
     private Button candidateExpandButton;
     private TextView toolbarStatus;
     private View emojiPanelView;
@@ -79,6 +96,7 @@ public class EmojiInputMethodService extends InputMethodService {
     private boolean englishMode;
     private boolean englishUppercase;
     private int textPage;
+    private int symbolCategory;
     private final StringBuilder pinyinBuffer = new StringBuilder();
     private HorizontalScrollView candidateScroll;
     private LinearLayout candidateStrip;
@@ -102,7 +120,6 @@ public class EmojiInputMethodService extends InputMethodService {
     private boolean chooseFirstPending;
     private boolean candidateExpanded;
 
-// 方法作用：按生命周期创建并初始化界面或服务状态（onCreate）。
     @Override
     public void onCreate() {
         super.onCreate();
@@ -111,79 +128,111 @@ public class EmojiInputMethodService extends InputMethodService {
         preloadPinyinDictionary();
     }
 
-// 方法作用：处理 onEvaluateInputViewShown 对应的输入并返回或更新相关结果（onEvaluateInputViewShown）。
     @Override
     public boolean onEvaluateInputViewShown() {
         super.onEvaluateInputViewShown();
         return true;
     }
 
-// 方法作用：处理 onEvaluateFullscreenMode 对应的输入并返回或更新相关结果（onEvaluateFullscreenMode）。
     @Override
     public boolean onEvaluateFullscreenMode() {
         return false;
     }
 
-// 方法作用：处理 onCreateInputView 对应的输入并返回或更新相关结果（onCreateInputView）。
     @Override
     public View onCreateInputView() {
+        if (getWindow() != null && getWindow().getWindow() != null) {
+            getWindow().getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        }
+
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(surfaceColor());
-        root.setMinimumHeight(dp(INPUT_HEIGHT_DP));
+        root.setBackgroundColor(Color.TRANSPARENT);
 
         customBackgroundActive = KeyboardBackgroundStore.hasBackground(this);
         keyboardBackground = new ImageView(this);
         keyboardBackground.setScaleType(ImageView.ScaleType.CENTER_CROP);
         keyboardBackground.setContentDescription("自定义键盘背景");
-        root.addView(keyboardBackground, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(INPUT_HEIGHT_DP)));
+        root.addView(keyboardBackground);
+
+        LinearLayout outerColumn = new LinearLayout(this);
+        outerColumn.setOrientation(LinearLayout.VERTICAL);
+
+        // 悬浮拼音编码条：置于固定高度键盘上方，不挤压下方 26 键布局。
+        pinyinFloatBar = new LinearLayout(this);
+        pinyinFloatBar.setOrientation(LinearLayout.HORIZONTAL);
+        pinyinFloatBar.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        pinyinFloatBar.setBackgroundColor(Color.TRANSPARENT);
+        pinyinFloatBar.setPadding(dp(8), 0, dp(8), dp(2));
+        pinyinFloatBar.setVisibility(View.GONE);
+
+        LinearLayout pinyinPill = new LinearLayout(this);
+        pinyinPill.setOrientation(LinearLayout.HORIZONTAL);
+        pinyinPill.setGravity(Gravity.CENTER_VERTICAL);
+        pinyinPill.setPadding(dp(10), dp(1), dp(4), dp(1));
+        pinyinPill.setElevation(dp(2));
+        pinyinPill.setBackground(UiSupport.roundedRect(
+                0xeb1e293b, 0x33ffffff, Math.max(1, dp(1)), dp(8)));
+
+        HorizontalScrollView composingScroll = new HorizontalScrollView(this);
+        composingScroll.setHorizontalScrollBarEnabled(false);
+        composingLabel = UiSupport.makeLabel(this, "", 13, Color.WHITE, Gravity.START | Gravity.CENTER_VERTICAL);
+        composingLabel.setTypeface(null, Typeface.BOLD);
+        composingLabel.setSingleLine(true);
+        composingScroll.addView(composingLabel, UiSupport.wrapMatch());
+        pinyinPill.addView(composingScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        Button clearPinyin = UiSupport.makeButton(this, "×", "清空拼音", view -> {
+            pinyinBuffer.setLength(0);
+            renderCandidates();
+        });
+        clearPinyin.setTextSize(14);
+        clearPinyin.setTextColor(0xccffffff);
+        clearPinyin.setPadding(dp(4), 0, dp(4), 0);
+        clearPinyin.setBackground(UiSupport.roundedRipple(
+                this, Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(6)));
+        pinyinPill.addView(clearPinyin, new LinearLayout.LayoutParams(dp(24), dp(20)));
+
+        pinyinFloatBar.addView(pinyinPill, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(PINYIN_FLOAT_DP - 2)));
+        outerColumn.addView(pinyinFloatBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(PINYIN_FLOAT_DP)));
 
         keyboardSurface = new LinearLayout(this);
         keyboardSurface.setOrientation(LinearLayout.VERTICAL);
-        keyboardSurface.setMinimumHeight(dp(INPUT_HEIGHT_DP));
 
         toolbar = new LinearLayout(this);
-        toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setPadding(dp(4), dp(2), dp(4), dp(2));
-        modeSwitch = button("☺", "切换到表情图库", view -> {
-            InputConnection connection = getCurrentInputConnection();
-            if (connection != null) {
-                connection.finishComposingText();
-            }
-            textMode = !textMode;
-            englishMode = false;
-            englishUppercase = false;
-            textPage = 0;
-            candidateExpanded = false;
-            pinyinBuffer.setLength(0);
-            refreshInputMode();
-        });
-        modeSwitch.setTextSize(21);
-        toolbar.addView(modeSwitch, new LinearLayout.LayoutParams(dp(48), dp(42)));
-
-        toolbarBody = new LinearLayout(this);
-        toolbarBody.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.addView(toolbarBody, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        toolbar.setOrientation(LinearLayout.VERTICAL);
         keyboardSurface.addView(toolbar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(TOOLBAR_HEIGHT_DP)));
 
         contentContainer = new LinearLayout(this);
         contentContainer.setOrientation(LinearLayout.VERTICAL);
         keyboardSurface.addView(contentContainer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(INPUT_HEIGHT_DP - TOOLBAR_HEIGHT_DP)));
-        root.addView(keyboardSurface, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(INPUT_HEIGHT_DP)));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        outerColumn.addView(keyboardSurface);
+
+        root.addView(outerColumn, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
         refreshInputMode();
         loadKeyboardBackgroundAsync();
         return root;
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（refreshInputMode）。
     private void refreshInputMode() {
         if (contentContainer == null) {
             return;
         }
+        Configuration config = getResources().getConfiguration();
+        int height = textMode && config.orientation == Configuration.ORIENTATION_LANDSCAPE
+                ? Math.min(INPUT_HEIGHT_DP, Math.round(config.screenHeightDp * 0.56f))
+                : INPUT_HEIGHT_DP;
+        keyboardSurface.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(height)));
+        keyboardBackground.setLayoutParams(new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(height), Gravity.BOTTOM));
+
         candidateGeneration++;
         chooseFirstPending = false;
         candidateExpanded = false;
@@ -192,16 +241,11 @@ public class EmojiInputMethodService extends InputMethodService {
         expandedCandidates = Collections.emptyList();
         expandedCandidatePinyin = "";
         expandedCandidatesLoading = false;
-        applySurfaceTheme();
-        modeSwitch.setText(textMode ? "☺" : "ABC");
-        modeSwitch.setContentDescription(textMode ? "切换到表情图库" : "返回文字键盘");
-        modeSwitch.setTextColor(primaryTextColor());
-        modeSwitch.setBackground(borderlessKeyBackground());
-        if (textMode && customBackgroundActive) {
-            modeSwitch.setShadowLayer(3f, 0f, 1f, Color.BLACK);
-        } else {
-            modeSwitch.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT);
+        if (pinyinFloatBar != null) {
+            pinyinFloatBar.setVisibility(View.GONE);
         }
+
+        applySurfaceTheme();
         rebuildToolbar();
         contentContainer.removeAllViews();
         if (textMode) {
@@ -219,68 +263,143 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：处理 rebuildToolbar 对应的输入并返回或更新相关结果（rebuildToolbar）。
     private void rebuildToolbar() {
-        toolbarBody.removeAllViews();
+        toolbar.removeAllViews();
+        idleBar = null;
+        candidateBar = null;
         candidateScroll = null;
         candidateStrip = null;
-        composingLabel = null;
         candidateExpandButton = null;
+        idleModeChip = null;
+        toolbarStatus = null;
+
+        // 空闲/非拼音页面工具栏（固定 46dp）。
+        idleBar = new LinearLayout(this);
+        idleBar.setOrientation(LinearLayout.HORIZONTAL);
+        idleBar.setGravity(Gravity.CENTER_VERTICAL);
+        idleBar.setPadding(dp(8), dp(4), dp(8), dp(4));
+
+        modeSwitch = makeToolbarButton(textMode ? "☺" : "ABC",
+                textMode ? "切换到表情图库" : "返回文字键盘",
+                textMode ? 19 : 13,
+                view -> {
+                    InputConnection connection = getCurrentInputConnection();
+                    if (connection != null) {
+                        connection.finishComposingText();
+                    }
+                    textMode = !textMode;
+                    englishMode = false;
+                    englishUppercase = false;
+                    textPage = 0;
+                    candidateExpanded = false;
+                    pinyinBuffer.setLength(0);
+                    refreshInputMode();
+                });
+        modeSwitch.setBackground(UiSupport.roundedRipple(
+                this,
+                customBackgroundActive ? 0x55000000 : UiSupport.subtleFillColor(this),
+                Color.TRANSPARENT, 0, dp(10)));
+        LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(dp(44), dp(36));
+        switchParams.rightMargin = dp(8);
+        idleBar.addView(modeSwitch, switchParams);
 
         if (textMode && textPage == 0) {
-            composingLabel = label("", 13);
-            composingLabel.setTextColor(secondaryTextColor());
-            composingLabel.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-            composingLabel.setSingleLine(true);
-            composingLabel.setMaxWidth(dp(100));
-            composingLabel.setEllipsize(TextUtils.TruncateAt.END);
-            composingLabel.setPadding(dp(6), 0, dp(4), 0);
-            toolbarBody.addView(composingLabel, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+            LinearLayout centerTools = new LinearLayout(this);
+            centerTools.setGravity(Gravity.CENTER_VERTICAL);
+
+            idleModeChip = UiSupport.makeButton(this, "", "切换中文或英文输入",
+                    view -> toggleLanguage());
+            idleModeChip.setTextSize(12);
+            idleModeChip.setSingleLine(true);
+            idleModeChip.setPadding(dp(12), 0, dp(12), 0);
+            LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            chipParams.rightMargin = dp(8);
+            centerTools.addView(idleModeChip, chipParams);
+
+            centerTools.addView(makeQuickChip("123", "打开数字键盘", view -> openTextPage(2)),
+                    new LinearLayout.LayoutParams(chipParams));
+            centerTools.addView(makeQuickChip("# 符号", "打开符号面板", view -> openTextPage(1)),
+                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+            idleBar.addView(centerTools, new LinearLayout.LayoutParams(0, dp(38), 1f));
+        } else {
+            toolbarStatus = label("", 14);
+            toolbarStatus.setTypeface(null, Typeface.BOLD);
+            toolbarStatus.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            toolbarStatus.setSingleLine(true);
+            toolbarStatus.setPadding(dp(4), 0, dp(4), 0);
+            idleBar.addView(toolbarStatus, new LinearLayout.LayoutParams(0, dp(38), 1f));
+        }
+
+        hideButton = makeToolbarButton("⌄", "收起键盘", 19, view -> requestHideSelf(0));
+        idleBar.addView(hideButton, new LinearLayout.LayoutParams(dp(40), dp(36)));
+        toolbar.addView(idleBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(TOOLBAR_HEIGHT_DP)));
+
+        // 打字态候选栏（与 idleBar 等高 46dp，替换工具栏而非挤压 26 键区）。
+        if (textMode && textPage == 0) {
+            candidateBar = new LinearLayout(this);
+            candidateBar.setOrientation(LinearLayout.HORIZONTAL);
+            candidateBar.setGravity(Gravity.CENTER_VERTICAL);
+            candidateBar.setPadding(dp(6), 0, dp(6), 0);
+            candidateBar.setVisibility(View.GONE);
 
             candidateScroll = new HorizontalScrollView(this);
             candidateScroll.setHorizontalScrollBarEnabled(false);
             candidateStrip = new LinearLayout(this);
             candidateStrip.setGravity(Gravity.CENTER_VERTICAL);
-            candidateScroll.addView(candidateStrip, matchWrap());
-            toolbarBody.addView(candidateScroll, new LinearLayout.LayoutParams(
-                    0, dp(42), 1f));
+            candidateScroll.addView(candidateStrip, UiSupport.wrapMatch());
+            candidateBar.addView(candidateScroll, new LinearLayout.LayoutParams(
+                    0, dp(TOOLBAR_HEIGHT_DP), 1f));
 
-            candidateExpandButton = button("▼", "展开全部候选词",
+            candidateExpandButton = makeToolbarButton("∨", "展开全部候选词", 16,
                     view -> setCandidateExpanded(!candidateExpanded));
-            candidateExpandButton.setTextSize(17);
-            candidateExpandButton.setTextColor(primaryTextColor());
-            candidateExpandButton.setBackground(borderlessKeyBackground());
-            if (customBackgroundActive) {
-                candidateExpandButton.setShadowLayer(3f, 0f, 1f, Color.BLACK);
-            }
             candidateExpandButton.setEnabled(false);
-            candidateExpandButton.setVisibility(View.INVISIBLE);
-            toolbarBody.addView(candidateExpandButton, new LinearLayout.LayoutParams(
-                    dp(42), dp(42)));
-        }
+            candidateExpandButton.setVisibility(View.GONE);
+            candidateBar.addView(candidateExpandButton, new LinearLayout.LayoutParams(
+                    dp(38), dp(38)));
 
-        toolbarStatus = label("", 11);
-        toolbarStatus.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        toolbarStatus.setSingleLine(true);
-        toolbarStatus.setEllipsize(TextUtils.TruncateAt.END);
-        toolbarStatus.setPadding(dp(4), 0, dp(6), 0);
-        if (!textMode || textPage != 0) {
-            toolbarBody.addView(toolbarStatus, new LinearLayout.LayoutParams(
-                    0, dp(42), 1f));
+            toolbar.addView(candidateBar, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(TOOLBAR_HEIGHT_DP)));
         }
         updateToolbarStatus();
     }
 
-// 方法作用：把异步加载结果应用到当前界面或状态（applySurfaceTheme）。
+    private Button makeQuickChip(String text, String desc, View.OnClickListener listener) {
+        Button chip = UiSupport.makeButton(this, text, desc, listener);
+        chip.setTextSize(12);
+        chip.setSingleLine(true);
+        chip.setPadding(dp(11), 0, dp(11), 0);
+        chip.setTextColor(primaryTextColor());
+        chip.setBackground(UiSupport.roundedRipple(
+                this,
+                customBackgroundActive ? 0x55000000 : UiSupport.railColor(this),
+                Color.TRANSPARENT, 0, dp(10)));
+        applyCustomShadow(chip);
+        return chip;
+    }
+
+    private Button makeToolbarButton(
+            String text,
+            String description,
+            int textSize,
+            View.OnClickListener listener) {
+        Button button = UiSupport.makeButton(this, text, description, listener);
+        button.setTextSize(textSize);
+        button.setTextColor(primaryTextColor());
+        button.setBackground(UiSupport.roundedRipple(
+                this, Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(10)));
+        applyCustomShadow(button);
+        return button;
+    }
+
     private void applySurfaceTheme() {
         boolean showBackground = textMode && customBackgroundActive;
         keyboardBackground.setVisibility(showBackground ? View.VISIBLE : View.GONE);
-        keyboardSurface.setBackgroundColor(showBackground ? Color.TRANSPARENT : surfaceColor());
-        toolbar.setBackgroundColor(showBackground ? 0x22000000 : toolbarColor());
+        keyboardSurface.setBackgroundColor(showBackground ? Color.TRANSPARENT : UiSupport.imeSurfaceColor(this));
+        toolbar.setBackgroundColor(showBackground ? 0x33000000 : UiSupport.toolbarColor(this));
     }
 
-// 方法作用：处理 preloadPinyinDictionary 对应的输入并返回或更新相关结果（preloadPinyinDictionary）。
     private void preloadPinyinDictionary() {
         dictionaryExecutor.execute(() -> {
             PinyinDictionary loaded = PinyinDictionary.load(getApplicationContext());
@@ -297,7 +416,6 @@ public class EmojiInputMethodService extends InputMethodService {
         });
     }
 
-// 方法作用：从文件、网络或内存加载数据（loadKeyboardBackgroundAsync）。
     private void loadKeyboardBackgroundAsync() {
         if (keyboardBackground == null || catalogExecutor == null) {
             return;
@@ -318,7 +436,6 @@ public class EmojiInputMethodService extends InputMethodService {
         });
     }
 
-// 方法作用：把异步加载结果应用到当前界面或状态（applyKeyboardBackground）。
     private void applyKeyboardBackground(int generation, long version, Bitmap bitmap) {
         if (destroyed || generation != backgroundGeneration) {
             if (bitmap != null) {
@@ -347,25 +464,40 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（updateToolbarStatus）。
     private void updateToolbarStatus() {
-        if (toolbarStatus == null) {
-            return;
-        }
+        String modeLabel;
         if (!textMode) {
-            toolbarStatus.setText("表情图库");
+            modeLabel = "表情图库";
+        } else if (textPage == 1) {
+            modeLabel = "符号面板";
+        } else if (textPage == 2) {
+            modeLabel = "数字键盘";
         } else if (englishMode) {
-            toolbarStatus.setText(englishUppercase ? "英文大写" : "英文");
+            modeLabel = englishUppercase ? "英文 · 大写" : "英文";
         } else if (pinyinDictionary == null) {
-            toolbarStatus.setText("中文 · 词库加载中");
+            modeLabel = "中文 · 加载中";
         } else if (pinyinDictionary.isEmpty()) {
-            toolbarStatus.setText("中文 · 词库不可用");
+            modeLabel = "中文 · 词库异常";
         } else {
-            toolbarStatus.setText("中文");
+            modeLabel = "中文拼音";
+        }
+
+        if (toolbarStatus != null) {
+            toolbarStatus.setText(modeLabel);
+        }
+        if (idleModeChip != null) {
+            idleModeChip.setText(modeLabel);
+            idleModeChip.setTypeface(null, Typeface.BOLD);
+            idleModeChip.setTextColor(customBackgroundActive
+                    ? Color.WHITE : UiSupport.selectedTextColor(this));
+            idleModeChip.setBackground(UiSupport.roundedRipple(
+                    this,
+                    customBackgroundActive ? 0x66000000 : UiSupport.selectedColor(this),
+                    Color.TRANSPARENT, 0, dp(10)));
+            applyCustomShadow(idleModeChip);
         }
     }
 
-// 方法作用：按生命周期释放线程、监听器和其他资源（onDestroy）。
     @Override
     public void onDestroy() {
         destroyed = true;
@@ -392,25 +524,33 @@ public class EmojiInputMethodService extends InputMethodService {
         super.onDestroy();
     }
 
-// 方法作用：创建并返回新的业务对象或界面对象（createEmojiPanel）。
     private View createEmojiPanel() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
 
         LinearLayout rail = new LinearLayout(this);
         rail.setOrientation(LinearLayout.VERTICAL);
-        rail.setBackgroundColor(railColor());
-        TextView galleryLabel = label("图库", 11);
+        rail.setBackgroundColor(UiSupport.railColor(this));
+        rail.setPadding(dp(4), dp(6), dp(4), dp(6));
+
+        TextView galleryLabel = UiSupport.makeLabel(
+                this, "图库", 11, UiSupport.secondaryTextColor(this), Gravity.CENTER);
+        galleryLabel.setTypeface(null, Typeface.BOLD);
         rail.addView(galleryLabel, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(28)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(22)));
+
         ScrollView galleryScroll = new ScrollView(this);
+        galleryScroll.setVerticalScrollBarEnabled(false);
         galleryRail = new LinearLayout(this);
         galleryRail.setOrientation(LinearLayout.VERTICAL);
-        galleryScroll.addView(galleryRail, matchWrap());
+        galleryScroll.addView(galleryRail, UiSupport.matchWrap());
         rail.addView(galleryScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(rail, new LinearLayout.LayoutParams(
-                dp(56), ViewGroup.LayoutParams.MATCH_PARENT));
+                dp(62), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        root.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(
+                Math.max(1, dp(1)), ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -419,217 +559,414 @@ public class EmojiInputMethodService extends InputMethodService {
 
         HorizontalScrollView packScroll = new HorizontalScrollView(this);
         packScroll.setHorizontalScrollBarEnabled(false);
+        packScroll.setBackgroundColor(UiSupport.toolbarColor(this));
         packStrip = new LinearLayout(this);
         packStrip.setOrientation(LinearLayout.HORIZONTAL);
-        packScroll.addView(packStrip, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        packStrip.setGravity(Gravity.CENTER_VERTICAL);
+        packStrip.setPadding(dp(8), dp(5), dp(8), dp(5));
+        packScroll.addView(packStrip, UiSupport.wrapMatch());
         panel.addView(packScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        panel.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
 
+        FrameLayout gridArea = new FrameLayout(this);
         GridView grid = new GridView(this);
-        grid.setNumColumns(4);
+        grid.setNumColumns(UiSupport.isLandscape(this) ? 6 : 4);
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        grid.setHorizontalSpacing(dp(2));
-        grid.setVerticalSpacing(dp(2));
-        grid.setPadding(dp(4), dp(2), dp(4), dp(2));
+        grid.setHorizontalSpacing(dp(6));
+        grid.setVerticalSpacing(dp(6));
+        grid.setPadding(dp(8), dp(8), dp(8), dp(8));
         grid.setClipToPadding(false);
-        gridAdapter = new EmojiGridAdapter(this, 76, 62);
+        gridAdapter = new EmojiGridAdapter(this, 76, 60);
         grid.setAdapter(gridAdapter);
         grid.setOnItemClickListener((parent, view, position, id) -> {
             EmojiCatalog.Item item = gridAdapter.getItem(position);
             selectedItemId = item.getId();
             sendEmoji(item);
         });
+        gridArea.addView(grid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        LinearLayout gridArea = new LinearLayout(this);
-        gridArea.setOrientation(LinearLayout.VERTICAL);
         emptyState = label("", 13);
-        emptyState.setTextColor(secondaryTextColor());
-        emptyState.setGravity(Gravity.CENTER);
+        emptyState.setTextColor(UiSupport.secondaryTextColor(this));
+        gridArea.addView(emptyState, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         grid.setEmptyView(emptyState);
-        gridArea.addView(grid, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        gridArea.addView(emptyState, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         panel.addView(gridArea, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        panel.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
 
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        compatibilityStatus = label("", 11);
-        compatibilityStatus.setTextColor(secondaryTextColor());
-        compatibilityStatus.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setBackgroundColor(UiSupport.toolbarColor(this));
+        footer.setPadding(dp(10), dp(4), dp(8), dp(4));
+
+        compatibilityStatus = UiSupport.makeLabel(
+                this, "", 11, UiSupport.secondaryTextColor(this),
+                Gravity.START | Gravity.CENTER_VERTICAL);
         compatibilityStatus.setMaxLines(2);
         compatibilityStatus.setEllipsize(TextUtils.TruncateAt.END);
-        footer.addView(compatibilityStatus, new LinearLayout.LayoutParams(0, dp(52), 1f));
-        Button share = button("分享", "手动分享所选表情", view -> shareSelectedManually());
-        footer.addView(share, new LinearLayout.LayoutParams(dp(66), dp(48)));
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        statusParams.rightMargin = dp(8);
+        footer.addView(compatibilityStatus, statusParams);
+
+        Button share = UiSupport.makeButton(this, "分享", "手动分享所选表情",
+                view -> shareSelectedManually());
+        share.setTextSize(12);
+        share.setTypeface(null, Typeface.BOLD);
+        share.setTextColor(Color.WHITE);
+        share.setPadding(dp(14), 0, dp(14), 0);
+        share.setBackground(UiSupport.gradientRipple(
+                this, UiSupport.accentColor(this), UiSupport.accentEndColor(this), dp(17)));
+        footer.addView(share, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         panel.addView(footer, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(54)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
 
         reloadCatalogAsync();
         return root;
     }
 
-// 方法作用：创建并返回新的业务对象或界面对象（createTextPanel）。
     private View createTextPanel() {
         if (textPage != 0) {
             return createSpecialPanel();
         }
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(4), dp(5), dp(4), dp(5));
 
-        LinearLayout letterArea = new LinearLayout(this);
-        letterArea.setOrientation(LinearLayout.VERTICAL);
-        letterArea.setPadding(dp(4), dp(2), dp(4), dp(2));
-        letterArea.setBackground(unifiedLetterAreaBackground());
-        addKeyRow(letterArea, "QWERTYUIOP", 0.0f, false);
-        addKeyRow(letterArea, "ASDFGHJKL", 0.50f, false);
-        addKeyRow(letterArea, "ZXCVBNM", 0.72f, true);
-        panel.addView(letterArea, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(LETTER_AREA_HEIGHT_DP)));
+        addKeyRow(panel, "QWERTYUIOP", 0f, false, "1234567890");
+        addKeyRow(panel, "ASDFGHJKL", 0.5f, false, null);
+        addKeyRow(panel, "ZXCVBNM", 0f, true, null);
 
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER);
-        addControlKey(controls, "符", "打开符号面板", view -> openTextPage(1), 0.9f);
-        addControlKey(controls, "123", "打开数字键盘", view -> openTextPage(2), 1.0f);
-        addControlKey(controls, ",", "输入逗号", view -> commitText("，"), 0.8f);
-        addControlKey(controls, "空格", "选择首个候选或输入空格", view -> chooseFirstCandidate(), 2.5f);
-        addControlKey(controls, "。", "输入句号", view -> commitText("。"), 0.8f);
-        if (englishMode) {
-            addControlKey(controls, englishUppercase ? "小写" : "大写",
-                    "切换英文大小写", view -> toggleCase(), 1.0f);
-        }
-        addControlKey(controls, "中英", "切换中文或英文输入", view -> toggleLanguage(), 1.0f);
-        addControlKey(controls, "回车", "换行", view -> sendEnter(), 1.0f);
+        controls.setWeightSum(10f);
+        addControlKey(controls, "符", "打开符号面板", view -> openTextPage(1), 1.0f, 14);
+        addControlKey(controls, "123", "打开数字键盘", view -> openTextPage(2), 1.15f, 13);
+        String comma = englishMode ? "," : "，";
+        String period = englishMode ? "." : "。";
+        addControlKey(controls, comma, "输入逗号", view -> commitText(comma), 0.95f, 17);
+
+        Button spaceKey = addKey(controls, englishMode ? "English" : "空格",
+                "选择首个候选或输入空格", view -> chooseFirstCandidate(),
+                3.4f, 13, letterKeyColor(), letterKeyShadowColor(),
+                letterKeyBorderColor(), secondaryTextColor());
+        spaceKey.setTypeface(null, Typeface.NORMAL);
+
+        addControlKey(controls, period, "输入句号", view -> commitText(period), 0.95f, 17);
+
+        Button langKey = addControlKey(controls, "",
+                englishMode ? "切换到中文" : "切换到英文",
+                view -> toggleLanguage(), 1.15f, 13);
+        langKey.setText(buildLangSwitchLabel());
+
+        addEnterKey(controls, 1.4f);
         panel.addView(controls, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(CONTROL_ROW_HEIGHT_DP)));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return panel;
     }
 
-// 方法作用：向界面或业务集合中添加新的元素（addKeyRow）。
-    private void addKeyRow(LinearLayout panel, String keys, float insetWeight, boolean withBackspace) {
+    /** 搜狗/百度风格“中/英”双色标识：当前语言蓝色加粗高亮。 */
+    private CharSequence buildLangSwitchLabel() {
+        String text = englishMode ? "英/中" : "中/英";
+        SpannableString span = new SpannableString(text);
+        int activeColor = customBackgroundActive ? Color.WHITE : UiSupport.selectedTextColor(this);
+        int mutedColor = secondaryTextColor();
+        span.setSpan(new ForegroundColorSpan(activeColor), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        span.setSpan(new StyleSpan(Typeface.BOLD), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        span.setSpan(new ForegroundColorSpan(mutedColor), 1, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        span.setSpan(new RelativeSizeSpan(0.82f), 1, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return span;
+    }
+
+    private void addKeyRow(
+            LinearLayout panel,
+            String keys,
+            float sideSpacerWeight,
+            boolean withSideControls,
+            String topDigits) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
-        if (insetWeight > 0f) {
-            View inset = new View(this);
-            row.addView(inset, new LinearLayout.LayoutParams(0, 1, insetWeight));
+        row.setWeightSum(10f);
+        if (sideSpacerWeight > 0f) {
+            row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, sideSpacerWeight));
+        }
+        if (withSideControls) {
+            if (englishMode) {
+                int shiftFill = englishUppercase
+                        ? (customBackgroundActive ? 0xb32563eb : UiSupport.selectedColor(this))
+                        : controlKeyColor();
+                int shiftText = englishUppercase
+                        ? (customBackgroundActive ? Color.WHITE : UiSupport.selectedTextColor(this))
+                        : primaryTextColor();
+                addKey(row, "⇧", englishUppercase ? "切换到小写" : "切换到大写",
+                        view -> toggleCase(), 1.5f, 18, shiftFill,
+                        controlKeyShadowColor(), Color.TRANSPARENT, shiftText);
+            } else {
+                Button qMark = addControlKey(row, "？", "输入问号，长按输入感叹号",
+                        view -> commitText("？"), 1.5f, 17);
+                qMark.setOnLongClickListener(view -> {
+                    commitText("！");
+                    return true;
+                });
+            }
         }
         for (int index = 0; index < keys.length(); index++) {
             String baseKey = String.valueOf(keys.charAt(index));
             String key = !englishMode || !englishUppercase
-                    ? baseKey.toLowerCase(java.util.Locale.ROOT) : baseKey;
-            addLetterKey(row, key, baseKey);
+                    ? baseKey.toLowerCase(Locale.ROOT) : baseKey;
+            String hint = topDigits != null && index < topDigits.length()
+                    ? String.valueOf(topDigits.charAt(index)) : null;
+            addLetterKey(row, key, baseKey, hint);
         }
-        if (withBackspace) {
-            View deleteGap = new View(this);
-            row.addView(deleteGap, new LinearLayout.LayoutParams(0, 1, 0.45f));
-            addControlKey(row, "删", "删除拼音或前一个字符", view -> deleteLast(), 1f);
+        if (withSideControls) {
+            addControlKey(row, "⌫", "删除拼音或前一个字符", view -> deleteLast(), 1.5f, 18);
         }
-        if (insetWeight > 0f && !withBackspace) {
-            View inset = new View(this);
-            row.addView(inset, new LinearLayout.LayoutParams(0, 1, insetWeight));
+        if (sideSpacerWeight > 0f) {
+            row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, sideSpacerWeight));
         }
         panel.addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     }
 
-// 方法作用：向界面或业务集合中添加新的元素（addLetterKey）。
-    private void addLetterKey(LinearLayout row, String text, String baseKey) {
-        Button key = button(text, "输入字母" + text, view -> appendPinyin(baseKey));
-        key.setTextSize(23);
-        key.setTextColor(primaryTextColor());
-        key.setBackground(borderlessKeyBackground());
-        if (textMode && customBackgroundActive) {
-            key.setShadowLayer(3f, 0f, 1f, Color.BLACK);
+    /** 第一行支持搜狗/百度风格右上角数字角标，长按直接输入数字。 */
+    private void addLetterKey(LinearLayout row, String keyText, String baseKey, String digitHint) {
+        if (digitHint == null) {
+            addKey(row, keyText, "输入字母" + keyText, view -> appendPinyin(baseKey),
+                    1f, 21, letterKeyColor(), letterKeyShadowColor(),
+                    letterKeyBorderColor(), primaryTextColor());
+            return;
         }
-        row.addView(key, new LinearLayout.LayoutParams(
+        FrameLayout keyCell = new FrameLayout(this);
+        keyCell.setClickable(true);
+        keyCell.setFocusable(true);
+        keyCell.setContentDescription("输入字母" + keyText + "，长按输入数字" + digitHint);
+        keyCell.setBackground(UiSupport.keyDrawable(
+                this, letterKeyColor(), letterKeyShadowColor(),
+                letterKeyBorderColor(), dp(7), dp(2), dp(3)));
+        keyCell.setOnClickListener(view -> appendPinyin(baseKey));
+        keyCell.setOnLongClickListener(view -> {
+            commitText(digitHint);
+            return true;
+        });
+
+        TextView letter = UiSupport.makeLabel(this, keyText, 20, primaryTextColor(), Gravity.CENTER);
+        applyCustomShadow(letter);
+        keyCell.addView(letter, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        TextView hintView = UiSupport.makeLabel(this, digitHint, 9, secondaryTextColor(), Gravity.CENTER);
+        FrameLayout.LayoutParams hintParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        hintParams.topMargin = dp(4);
+        hintParams.rightMargin = dp(5);
+        keyCell.addView(hintView, hintParams);
+
+        row.addView(keyCell, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
     }
 
-// 方法作用：创建并返回新的业务对象或界面对象（createSpecialPanel）。
     private View createSpecialPanel() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout title = new LinearLayout(this);
-        title.setGravity(Gravity.CENTER_VERTICAL);
-        addControlKey(title, "返回", "返回文字键盘", view -> openTextPage(0), 1f);
-        TextView label = label(textPage == 1 ? "符号" : "数字", 14);
-        title.addView(label, new LinearLayout.LayoutParams(0, dp(42), 3f));
-        panel.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        panel.setPadding(dp(4), dp(5), dp(4), dp(5));
+
         if (textPage == 1) {
-            addSpecialRows(panel, new String[]{
-                    "！@#$%^&*()", "+-=_/\\|~`", "（）【】{}<>", "，。！？：；‘’“”", "、·…—"
-            }, 10);
-        } else {
-            addSpecialRows(panel, new String[]{"123", "456", "789", "0.,"}, 3);
+            // 搜狗/百度风分类符号面板：顶部分类胶囊 + 3 行宽松符号 + 底部控制栏。
+            LinearLayout categoryRow = new LinearLayout(this);
+            categoryRow.setGravity(Gravity.CENTER);
+            categoryRow.setPadding(dp(2), 0, dp(2), dp(4));
+            for (int index = 0; index < SYMBOL_CATEGORY_NAMES.length; index++) {
+                int categoryIndex = index;
+                Button tab = UiSupport.makeButton(this, SYMBOL_CATEGORY_NAMES[index],
+                        "切换到" + SYMBOL_CATEGORY_NAMES[index] + "符号", view -> {
+                            symbolCategory = categoryIndex;
+                            refreshInputMode();
+                        });
+                tab.setTextSize(12);
+                tab.setSingleLine(true);
+                boolean active = symbolCategory == index;
+                tab.setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+                tab.setTextColor(active && !customBackgroundActive
+                        ? UiSupport.selectedTextColor(this) : primaryTextColor());
+                tab.setBackground(UiSupport.roundedRipple(
+                        this,
+                        active ? (customBackgroundActive ? 0x66000000 : UiSupport.selectedColor(this))
+                                : controlKeyColor(),
+                        Color.TRANSPARENT, 0, dp(8)));
+                LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                tabParams.leftMargin = dp(2);
+                tabParams.rightMargin = dp(2);
+                categoryRow.addView(tab, tabParams);
+            }
+            panel.addView(categoryRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.72f));
+
+            String[] rows = SYMBOL_CATEGORY_ROWS[Math.max(0,
+                    Math.min(symbolCategory, SYMBOL_CATEGORY_ROWS.length - 1))];
+            for (String values : rows) {
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER);
+                for (int index = 0; index < values.length(); index++) {
+                    String value = String.valueOf(values.charAt(index));
+                    addKey(row, value, "输入" + value, view -> commitText(value),
+                            1f, 18, letterKeyColor(), letterKeyShadowColor(),
+                            letterKeyBorderColor(), primaryTextColor());
+                }
+                panel.addView(row, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            }
+
+            LinearLayout controls = new LinearLayout(this);
+            controls.setGravity(Gravity.CENTER);
+            controls.setWeightSum(8.6f);
+            addControlKey(controls, "返回", "返回文字键盘", view -> openTextPage(0), 1.5f, 13);
+            addControlKey(controls, "123", "打开数字键盘", view -> openTextPage(2), 1.3f, 13);
+            addKey(controls, "空格", "输入空格", view -> commitText(" "),
+                    2.8f, 13, letterKeyColor(), letterKeyShadowColor(),
+                    letterKeyBorderColor(), secondaryTextColor());
+            addControlKey(controls, "⌫", "删除一个字符", view -> deleteLast(), 1.5f, 18);
+            addEnterKey(controls, 1.5f);
+            panel.addView(controls, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+            return panel;
         }
+
+        // 搜狗/百度三栏九宫格数字键盘：左侧常用符号、中间 3x4 大数字、右侧功能列。
+        addNumpadRow(panel, "，", "1", "2", "3", "⌫", null);
+        addNumpadRow(panel, "。", "4", "5", "6", "空格", null);
+        addNumpadRow(panel, "：", "7", "8", "9", "返回", null);
+        addNumpadRow(panel, "@", "符", "0", ".", null, "enter");
         return panel;
     }
 
-// 方法作用：向界面或业务集合中添加新的元素（addSpecialRows）。
-    private void addSpecialRows(LinearLayout panel, String[] rows, int columns) {
-        for (String values : rows) {
-            LinearLayout row = new LinearLayout(this);
-            row.setGravity(Gravity.CENTER);
-            for (int index = 0; index < values.length(); index++) {
-                String value = String.valueOf(values.charAt(index));
-                addControlKey(row, value, "输入" + value, view -> commitText(value), 1f);
+    private void addNumpadRow(
+            LinearLayout panel,
+            String leftOp,
+            String c1,
+            String c2,
+            String c3,
+            String rightLabel,
+            String rightAction) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER);
+        row.setWeightSum(7.1f);
+        addControlKey(row, leftOp, "输入" + leftOp, view -> commitText(leftOp), 1.15f, 17);
+
+        String[] center = {c1, c2, c3};
+        for (String key : center) {
+            if ("符".equals(key)) {
+                addControlKey(row, "符", "打开符号面板", view -> openTextPage(1), 1.55f, 14);
+            } else {
+                addKey(row, key, "输入" + key, view -> commitText(key),
+                        1.55f, ".".equals(key) ? 20 : 21, letterKeyColor(),
+                        letterKeyShadowColor(), letterKeyBorderColor(), primaryTextColor());
             }
-            panel.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
         }
-        if (textPage == 2) {
-            LinearLayout row = new LinearLayout(this);
-            row.setGravity(Gravity.CENTER);
-            addControlKey(row, "删", "删除一个字符", view -> deleteLast(), 1f);
-            addControlKey(row, "回车", "换行", view -> sendEnter(), 1f);
-            panel.addView(row, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+
+        if ("enter".equals(rightAction)) {
+            addEnterKey(row, 1.3f);
+        } else if ("⌫".equals(rightLabel)) {
+            addControlKey(row, "⌫", "删除一个字符", view -> deleteLast(), 1.3f, 18);
+        } else if ("空格".equals(rightLabel)) {
+            addControlKey(row, "空格", "输入空格", view -> commitText(" "), 1.3f, 13);
+        } else {
+            addControlKey(row, "返回", "返回文字键盘", view -> openTextPage(0), 1.3f, 13);
         }
+        panel.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
     }
 
-// 方法作用：显示或打开对应的交互界面（openTextPage）。
     private void openTextPage(int page) {
         commitPinyin();
         textPage = page;
         refreshInputMode();
     }
 
-// 方法作用：向界面或业务集合中添加新的元素（addControlKey）。
-    private void addControlKey(
+    private Button addControlKey(
             LinearLayout row,
             String text,
             String description,
             View.OnClickListener listener,
-            float weight) {
-        Button key = button(text, description, listener);
-        key.setTextSize(15);
-        key.setBackground(controlKeyBackground());
-        key.setTextColor(primaryTextColor());
-        if (textMode && customBackgroundActive) {
-            key.setShadowLayer(3f, 0f, 1f, Color.BLACK);
-        }
-        LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, weight);
-        layout.setMargins(dp(1), dp(2), dp(1), dp(2));
-        row.addView(key, layout);
+            float weight,
+            int textSize) {
+        return addKey(row, text, description, listener, weight, textSize,
+                controlKeyColor(), controlKeyShadowColor(), Color.TRANSPARENT, primaryTextColor());
     }
 
-// 方法作用：向当前拼音缓冲区追加输入并刷新候选（appendPinyin）。
+    private void addEnterKey(LinearLayout row, float weight) {
+        String label = resolveEnterLabel();
+        int fill = customBackgroundActive ? 0xb32563eb : UiSupport.accentColor(this);
+        int shadow = customBackgroundActive ? Color.TRANSPARENT : UiSupport.accentEndColor(this);
+        Button key = addKey(row, label, "回车或执行输入框操作", view -> sendEnter(),
+                weight, label.length() > 1 ? 13 : 18, fill, shadow, Color.TRANSPARENT, Color.WHITE);
+        key.setTypeface(null, Typeface.BOLD);
+    }
+
+    private String resolveEnterLabel() {
+        EditorInfo info = getCurrentInputEditorInfo();
+        if (info == null || (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) {
+            return "↵";
+        }
+        switch (info.imeOptions & EditorInfo.IME_MASK_ACTION) {
+            case EditorInfo.IME_ACTION_SEND:
+                return "发送";
+            case EditorInfo.IME_ACTION_SEARCH:
+                return "搜索";
+            case EditorInfo.IME_ACTION_DONE:
+                return "完成";
+            case EditorInfo.IME_ACTION_NEXT:
+                return "下一项";
+            case EditorInfo.IME_ACTION_GO:
+                return "前往";
+            default:
+                return "↵";
+        }
+    }
+
+    private Button addKey(
+            LinearLayout row,
+            String text,
+            String description,
+            View.OnClickListener listener,
+            float weight,
+            int textSize,
+            int fillColor,
+            int shadowColor,
+            int borderColor,
+            int textColor) {
+        Button key = UiSupport.makeButton(this, text, description, listener);
+        key.setTextSize(textSize);
+        key.setSingleLine();
+        key.setPadding(0, 0, 0, 0);
+        key.setTextColor(textColor);
+        Drawable background = UiSupport.keyDrawable(
+                this, fillColor, shadowColor, borderColor, dp(7), dp(2), dp(3));
+        key.setBackground(background);
+        applyCustomShadow(key);
+        row.addView(key, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, weight));
+        return key;
+    }
+
     private void appendPinyin(String key) {
         if (englishMode) {
-            commitText(englishUppercase ? key.toUpperCase(java.util.Locale.ROOT)
-                    : key.toLowerCase(java.util.Locale.ROOT));
+            commitText(englishUppercase ? key.toUpperCase(Locale.ROOT)
+                    : key.toLowerCase(Locale.ROOT));
             return;
         }
-        pinyinBuffer.append(key.toLowerCase(java.util.Locale.ROOT));
+        pinyinBuffer.append(key.toLowerCase(Locale.ROOT));
         renderCandidates();
     }
 
-// 方法作用：切换键盘模式并刷新相关界面（toggleLanguage）。
     private void toggleLanguage() {
         commitPinyin();
         englishMode = !englishMode;
@@ -637,13 +974,11 @@ public class EmojiInputMethodService extends InputMethodService {
         refreshInputMode();
     }
 
-// 方法作用：切换键盘模式并刷新相关界面（toggleCase）。
     private void toggleCase() {
         englishUppercase = !englishUppercase;
         refreshInputMode();
     }
 
-// 方法作用：删除目标数据并清理相关引用或临时文件（deleteLast）。
     private void deleteLast() {
         if (pinyinBuffer.length() > 0) {
             pinyinBuffer.deleteCharAt(pinyinBuffer.length() - 1);
@@ -657,13 +992,11 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：构建并更新用户界面内容（renderCandidates）。
     private void renderCandidates() {
         if (candidateStrip == null || composingLabel == null) {
             return;
         }
         String pinyin = pinyinBuffer.toString();
-        composingLabel.setText(pinyin.isEmpty() && englishMode ? "英文" : pinyin);
         InputConnection connection = getCurrentInputConnection();
         if (connection != null) {
             connection.setComposingText(pinyin, 1);
@@ -676,7 +1009,20 @@ public class EmojiInputMethodService extends InputMethodService {
         expandedCandidatesLoading = false;
         candidateStrip.removeAllViews();
         updateCandidateExpandButton(false);
-        if (pinyin.isEmpty()) {
+
+        boolean hasPinyin = !pinyin.isEmpty();
+        if (idleBar != null) {
+            idleBar.setVisibility(hasPinyin ? View.GONE : View.VISIBLE);
+        }
+        if (candidateBar != null) {
+            candidateBar.setVisibility(hasPinyin ? View.VISIBLE : View.GONE);
+        }
+        if (pinyinFloatBar != null) {
+            pinyinFloatBar.setVisibility(hasPinyin ? View.VISIBLE : View.GONE);
+        }
+        composingLabel.setText(pinyin);
+
+        if (!hasPinyin) {
             chooseFirstPending = false;
             if (candidateExpanded) {
                 setCandidateExpanded(false);
@@ -688,7 +1034,6 @@ public class EmojiInputMethodService extends InputMethodService {
             return;
         }
         showCandidateMessage("候选检索中");
-        // 生成号用于丢弃过期异步结果，避免旧查询覆盖用户刚输入的新状态。
         dictionaryExecutor.execute(() -> {
             if (destroyed || generation != candidateGeneration) {
                 return;
@@ -698,7 +1043,6 @@ public class EmojiInputMethodService extends InputMethodService {
         });
     }
 
-// 方法作用：把异步加载结果应用到当前界面或状态（applyCandidateResult）。
     private void applyCandidateResult(int generation, String pinyin, List<String> candidates) {
         if (destroyed || generation != candidateGeneration
                 || !textMode || !pinyin.equals(pinyinBuffer.toString())
@@ -723,39 +1067,59 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：构建并更新用户界面内容（renderCandidateButtons）。
     private void renderCandidateButtons(List<String> candidates) {
         if (candidateStrip == null) {
             return;
         }
         candidateStrip.removeAllViews();
-        for (String candidate : candidates) {
-            Button button = button(candidate, "选择候选词" + candidate,
+        for (int index = 0; index < candidates.size(); index++) {
+            String candidate = candidates.get(index);
+            boolean primary = index == 0;
+            if (index > 0) {
+                View sep = new View(this);
+                sep.setBackgroundColor(customBackgroundActive
+                        ? 0x44ffffff : UiSupport.dividerColor(this));
+                candidateStrip.addView(sep, new LinearLayout.LayoutParams(
+                        Math.max(1, dp(1)), dp(16)));
+            }
+            Button button = UiSupport.makeButton(this, candidate, "选择候选词" + candidate,
                     view -> commitCandidate(candidate));
-            button.setTextSize(16);
-            button.setTextColor(primaryTextColor());
-            button.setBackground(borderlessKeyBackground());
+            button.setTextSize(17);
+            button.setSingleLine(true);
+            button.setMinWidth(dp(46));
+            button.setPadding(dp(14), 0, dp(14), 0);
+            button.setTypeface(null, primary ? Typeface.BOLD : Typeface.NORMAL);
+            button.setTextColor(primary && !customBackgroundActive
+                    ? UiSupport.selectedTextColor(this) : primaryTextColor());
+            int fill = primary
+                    ? (customBackgroundActive ? 0x66000000 : UiSupport.selectedColor(this))
+                    : Color.TRANSPARENT;
+            button.setBackground(UiSupport.roundedRipple(
+                    this, fill, Color.TRANSPARENT, 0, dp(10)));
+            applyCustomShadow(button);
             candidateStrip.addView(button, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
         }
         if (candidates.isEmpty()) {
-            candidateStrip.addView(label("无候选", 12), new LinearLayout.LayoutParams(dp(70), dp(42)));
+            TextView empty = label("无候选", 13);
+            empty.setTextColor(secondaryTextColor());
+            empty.setPadding(dp(10), 0, dp(10), 0);
+            candidateStrip.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
         }
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（updateCandidateExpandButton）。
     private void updateCandidateExpandButton(boolean hasCandidates) {
         if (candidateExpandButton == null) {
             return;
         }
-        candidateExpandButton.setVisibility(hasCandidates ? View.VISIBLE : View.INVISIBLE);
+        candidateExpandButton.setVisibility(hasCandidates ? View.VISIBLE : View.GONE);
         candidateExpandButton.setEnabled(hasCandidates);
-        candidateExpandButton.setText(candidateExpanded ? "▲" : "▼");
+        candidateExpandButton.setText(candidateExpanded ? "∧" : "∨");
         candidateExpandButton.setContentDescription(
                 candidateExpanded ? "收起候选词" : "展开全部候选词");
     }
 
-// 方法作用：更新对象状态或注册回调（setCandidateExpanded）。
     private void setCandidateExpanded(boolean expanded) {
         boolean canExpand = textMode && textPage == 0
                 && !currentCandidates.isEmpty()
@@ -776,7 +1140,6 @@ public class EmojiInputMethodService extends InputMethodService {
                         ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-// 方法作用：在后台加载当前完整拼音的全部候选，避免阻塞按键响应。
     private void loadExpandedCandidates(String pinyin) {
         if (pinyin == null || pinyin.isEmpty() || pinyinDictionary == null
                 || pinyin.equals(expandedCandidatePinyin)) {
@@ -796,7 +1159,6 @@ public class EmojiInputMethodService extends InputMethodService {
         });
     }
 
-// 方法作用：仅把仍属于当前拼音的全量查询结果应用到展开面板。
     private void applyExpandedCandidateResult(
             int generation, String pinyin, List<String> candidates) {
         if (destroyed || generation != candidateGeneration
@@ -811,7 +1173,6 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：显示或打开对应的交互界面（showExpandedCandidatePanel）。
     private void showExpandedCandidatePanel() {
         if (!candidateExpanded || contentContainer == null) {
             return;
@@ -821,89 +1182,104 @@ public class EmojiInputMethodService extends InputMethodService {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-// 方法作用：创建并返回新的业务对象或界面对象（createExpandedCandidatePanel）。
     private View createExpandedCandidatePanel() {
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+
+        View body;
         if (expandedCandidatesLoading || expandedCandidatePinyin.isEmpty()) {
-            return createExpandedCandidateMessage("正在加载全部候选");
-        }
-        if (expandedCandidates.isEmpty()) {
-            return createExpandedCandidateMessage("无更多候选");
-        }
-
-        List<String> candidates = expandedCandidates;
-        GridView grid = new GridView(this);
-        grid.setNumColumns(EXPANDED_CANDIDATE_COLUMNS);
-        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        grid.setHorizontalSpacing(dp(2));
-        grid.setVerticalSpacing(dp(2));
-        grid.setPadding(dp(6), dp(4), dp(6), dp(4));
-        grid.setClipToPadding(false);
-        grid.setVerticalScrollBarEnabled(true);
-        grid.setBackground(unifiedLetterAreaBackground());
-        grid.setAdapter(new BaseAdapter() {
-            @Override
-            public int getCount() {
-                return candidates.size();
-            }
-
-            @Override
-            public String getItem(int position) {
-                return candidates.get(position);
-            }
-
-            @Override
-            public long getItemId(int position) {
-                return position;
-            }
-
-            @Override
-            public View getView(int position, View convertView, ViewGroup parent) {
-                Button candidateButton;
-                if (convertView instanceof Button) {
-                    candidateButton = (Button) convertView;
-                } else {
-                    candidateButton = button("", "", null);
-                    candidateButton.setTextSize(18);
-                    candidateButton.setSingleLine(true);
-                    candidateButton.setEllipsize(TextUtils.TruncateAt.END);
-                    candidateButton.setGravity(Gravity.CENTER);
-                    candidateButton.setLayoutParams(new AbsListView.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+            body = createExpandedCandidateMessage("正在加载全部候选");
+        } else if (expandedCandidates.isEmpty()) {
+            body = createExpandedCandidateMessage("无更多候选");
+        } else {
+            List<String> candidates = expandedCandidates;
+            GridView grid = new GridView(this);
+            grid.setNumColumns(UiSupport.isLandscape(this) ? 6 : 4);
+            grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+            grid.setHorizontalSpacing(dp(6));
+            grid.setVerticalSpacing(dp(6));
+            grid.setPadding(dp(8), dp(8), dp(8), dp(8));
+            grid.setClipToPadding(false);
+            grid.setVerticalScrollBarEnabled(true);
+            grid.setAdapter(new BaseAdapter() {
+                @Override
+                public int getCount() {
+                    return candidates.size();
                 }
-                String candidate = getItem(position);
-                candidateButton.setText(candidate);
-                candidateButton.setContentDescription("选择候选词" + candidate);
-                candidateButton.setTextColor(primaryTextColor());
-                candidateButton.setBackground(borderlessKeyBackground());
-                candidateButton.setOnClickListener(view -> commitCandidate(candidate));
-                if (customBackgroundActive) {
-                    candidateButton.setShadowLayer(3f, 0f, 1f, Color.BLACK);
-                } else {
-                    candidateButton.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT);
+
+                @Override
+                public String getItem(int position) {
+                    return candidates.get(position);
                 }
-                return candidateButton;
-            }
-        });
-        return grid;
+
+                @Override
+                public long getItemId(int position) {
+                    return position;
+                }
+
+                @Override
+                public View getView(int position, View convertView, ViewGroup parent) {
+                    Button candidateButton;
+                    if (convertView instanceof Button) {
+                        candidateButton = (Button) convertView;
+                    } else {
+                        candidateButton = UiSupport.makeButton(EmojiInputMethodService.this, "", "", null);
+                        candidateButton.setTextSize(16);
+                        candidateButton.setSingleLine(true);
+                        candidateButton.setEllipsize(TextUtils.TruncateAt.END);
+                        candidateButton.setGravity(Gravity.CENTER);
+                        candidateButton.setLayoutParams(new AbsListView.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+                    }
+                    String candidate = getItem(position);
+                    candidateButton.setText(candidate);
+                    candidateButton.setContentDescription("选择候选词" + candidate);
+                    candidateButton.setTextColor(primaryTextColor());
+                    candidateButton.setBackground(UiSupport.roundedRipple(
+                            EmojiInputMethodService.this, letterKeyColor(),
+                            letterKeyBorderColor(), Math.max(1, dp(1)), dp(9)));
+                    applyCustomShadow(candidateButton);
+                    candidateButton.setOnClickListener(view -> commitCandidate(candidate));
+                    return candidateButton;
+                }
+            });
+            body = grid;
+        }
+        container.addView(body, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(dp(6), dp(3), dp(6), dp(5));
+        footer.setWeightSum(3f);
+        addControlKey(footer, "⌫ 退格", "删除一个拼音字母", view -> deleteLast(), 1f, 13);
+        addControlKey(footer, "清空", "清空当前拼音", view -> {
+            pinyinBuffer.setLength(0);
+            renderCandidates();
+        }, 1f, 13);
+        addControlKey(footer, "∧ 收起", "收起候选词", view -> setCandidateExpanded(false), 1f, 13);
+        container.addView(footer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        return container;
     }
 
-// 方法作用：创建展开候选面板的加载状态或空状态。
     private View createExpandedCandidateMessage(String message) {
         TextView state = label(message, 14);
-        state.setBackground(unifiedLetterAreaBackground());
+        state.setTextColor(secondaryTextColor());
         state.setPadding(dp(12), dp(8), dp(12), dp(8));
         return state;
     }
 
-// 方法作用：显示或打开对应的交互界面（showCandidateMessage）。
     private void showCandidateMessage(String message) {
         candidateStrip.removeAllViews();
         updateCandidateExpandButton(false);
-        candidateStrip.addView(label(message, 12),
-                new LinearLayout.LayoutParams(dp(110), dp(40)));
+        TextView msg = label(message, 13);
+        msg.setTextColor(secondaryTextColor());
+        msg.setPadding(dp(10), 0, dp(10), 0);
+        candidateStrip.addView(msg, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
     }
 
-// 方法作用：根据候选条件选择并返回目标项（chooseFirstCandidate）。
     private void chooseFirstCandidate() {
         if (pinyinBuffer.length() == 0) {
             commitText(" ");
@@ -922,7 +1298,6 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：把文本或富内容提交到当前输入连接（commitCandidate）。
     private void commitCandidate(String candidate) {
         InputConnection connection = getCurrentInputConnection();
         if (connection != null && connection.commitText(candidate, 1)
@@ -948,7 +1323,6 @@ public class EmojiInputMethodService extends InputMethodService {
                 && field != (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
     }
 
-// 方法作用：把文本或富内容提交到当前输入连接（commitPinyin）。
     private void commitPinyin() {
         if (pinyinBuffer.length() == 0) {
             return;
@@ -965,7 +1339,6 @@ public class EmojiInputMethodService extends InputMethodService {
         renderCandidates();
     }
 
-// 方法作用：把文本或富内容提交到当前输入连接（commitText）。
     private void commitText(String text) {
         commitPinyin();
         InputConnection connection = getCurrentInputConnection();
@@ -974,7 +1347,6 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：把当前选中的内容发送到目标输入框或分享面板（sendEnter）。
     private void sendEnter() {
         commitPinyin();
         InputConnection connection = getCurrentInputConnection();
@@ -992,7 +1364,6 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：处理 onStartInput 对应的输入并返回或更新相关结果（onStartInput）。
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         super.onStartInput(attribute, restarting);
@@ -1012,16 +1383,15 @@ public class EmojiInputMethodService extends InputMethodService {
         updateCompatibilityStatus(attribute);
     }
 
-// 方法作用：处理 onStartInputView 对应的输入并返回或更新相关结果（onStartInputView）。
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
         loadKeyboardBackgroundAsync();
         reloadCatalogAsync();
+        refreshInputMode();
         updateCompatibilityStatus(info);
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（reloadCatalogAsync）。
     private void reloadCatalogAsync() {
         if (galleryRail == null || packStrip == null || gridAdapter == null) {
             return;
@@ -1035,12 +1405,12 @@ public class EmojiInputMethodService extends InputMethodService {
                         EmojiSelectionStore.resolve(this, loaded);
                 mainHandler.post(() -> applyCatalogResult(generation, loaded, selection));
             } catch (Exception exception) {
+                UiSupport.logFailure(Log.ERROR, UiSupport.TAG_CATALOG, "imeReloadCatalog", exception, null);
                 mainHandler.post(() -> applyCatalogFailure(generation));
             }
         });
     }
 
-// 方法作用：把异步加载结果应用到当前界面或状态（applyCatalogResult）。
     private void applyCatalogResult(
             int generation,
             EmojiCatalog loaded,
@@ -1056,7 +1426,6 @@ public class EmojiInputMethodService extends InputMethodService {
         renderCatalog();
     }
 
-// 方法作用：把异步加载结果应用到当前界面或状态（applyCatalogFailure）。
     private void applyCatalogFailure(int generation) {
         if (destroyed || generation != catalogGeneration) {
             return;
@@ -1072,7 +1441,6 @@ public class EmojiInputMethodService extends InputMethodService {
         setStatus("表情库读取失败");
     }
 
-// 方法作用：构建并更新用户界面内容（renderCatalog）。
     private void renderCatalog() {
         renderGalleries();
         renderPacks();
@@ -1080,45 +1448,68 @@ public class EmojiInputMethodService extends InputMethodService {
         EmojiSelectionStore.save(this, selectedGalleryId, selectedPackId);
     }
 
-// 方法作用：构建并更新用户界面内容（renderGalleries）。
     private void renderGalleries() {
         galleryRail.removeAllViews();
         for (EmojiCatalog.Gallery gallery : catalog.getGalleries()) {
-            Button button = button(
+            boolean selected = gallery.getId().equals(selectedGalleryId);
+            Button button = UiSupport.makeButton(
+                    this,
                     gallery.getName(),
                     "选择图库" + gallery.getName(),
                     view -> selectGallery(gallery.getId()));
-            button.setTextSize(10);
+            button.setTextSize(11);
             button.setMaxLines(2);
             button.setEllipsize(TextUtils.TruncateAt.END);
-            styleSelection(button, gallery.getId().equals(selectedGalleryId));
-            galleryRail.addView(button, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+            button.setPadding(dp(4), dp(2), dp(4), dp(2));
+            if (selected) {
+                button.setTypeface(null, Typeface.BOLD);
+                button.setTextColor(Color.WHITE);
+                button.setBackground(UiSupport.gradientRipple(
+                        this, UiSupport.accentColor(this), UiSupport.accentEndColor(this), dp(10)));
+            } else {
+                button.setTypeface(null, Typeface.NORMAL);
+                button.setTextColor(UiSupport.primaryTextColor(this));
+                button.setBackground(UiSupport.roundedRipple(
+                        this, Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(10)));
+            }
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+            params.bottomMargin = dp(4);
+            galleryRail.addView(button, params);
         }
     }
 
-// 方法作用：构建并更新用户界面内容（renderPacks）。
     private void renderPacks() {
         packStrip.removeAllViews();
         List<EmojiCatalog.Pack> packs = catalog.getPacksForGallery(selectedGalleryId);
         for (EmojiCatalog.Pack pack : packs) {
-            Button button = button(
+            Button button = UiSupport.makeButton(
+                    this,
                     pack.getName(),
                     "选择表情包" + pack.getName(),
                     view -> selectPack(pack.getId()));
-            button.setTextSize(11);
-            button.setMaxLines(2);
+            button.setTextSize(12);
+            button.setSingleLine(true);
             button.setEllipsize(TextUtils.TruncateAt.END);
-            styleSelection(button, pack.getId().equals(selectedPackId));
-            packStrip.addView(button, new LinearLayout.LayoutParams(dp(72), dp(54)));
+            button.setMinWidth(dp(56));
+            button.setMaxWidth(dp(120));
+            button.setPadding(dp(11), 0, dp(11), 0);
+            UiSupport.stylePillTab(
+                    this, button, pack.getId().equals(selectedPackId), UiSupport.cardColor(this));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            params.rightMargin = dp(6);
+            packStrip.addView(button, params);
         }
         if (packs.isEmpty()) {
-            packStrip.addView(label("当前图库为空", 11),
-                    new LinearLayout.LayoutParams(dp(150), dp(54)));
+            TextView empty = UiSupport.makeLabel(
+                    this, "当前图库为空", 11, UiSupport.secondaryTextColor(this), Gravity.CENTER);
+            empty.setPadding(dp(8), 0, dp(8), 0);
+            packStrip.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
         }
     }
 
-// 方法作用：构建并更新用户界面内容（renderItems）。
     private void renderItems() {
         EmojiCatalog.Pack pack = selectedPack();
         if (pack == null) {
@@ -1135,7 +1526,6 @@ public class EmojiInputMethodService extends InputMethodService {
         updateCompatibilityStatus(getCurrentInputEditorInfo());
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectGallery）。
     private void selectGallery(String galleryId) {
         selectedGalleryId = galleryId;
         List<EmojiCatalog.Pack> packs = catalog.getPacksForGallery(galleryId);
@@ -1144,7 +1534,6 @@ public class EmojiInputMethodService extends InputMethodService {
         renderCatalog();
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectPack）。
     private void selectPack(String packId) {
         selectedPackId = packId;
         selectedItemId = firstItemId(selectedPack());
@@ -1153,7 +1542,6 @@ public class EmojiInputMethodService extends InputMethodService {
         EmojiSelectionStore.save(this, selectedGalleryId, selectedPackId);
     }
 
-// 方法作用：把当前选中的内容发送到目标输入框或分享面板（sendEmoji）。
     private void sendEmoji(EmojiCatalog.Item item) {
         InputConnection connection = getCurrentInputConnection();
         EditorInfo editorInfo = getCurrentInputEditorInfo();
@@ -1164,13 +1552,14 @@ public class EmojiInputMethodService extends InputMethodService {
         try {
             Uri uri = EmojiFileStore.getUri(this, item);
             String mimeType = item.getMimeType();
-            // 优先走标准 rich-content 提交；目标编辑器拒绝后再降级为分享流程。
             if (ImageSendPolicy.initialAction(supportsMimeType(editorInfo, mimeType))
                     == ImageSendPolicy.InitialAction.COMMIT) {
                 boolean committed;
                 try {
                     committed = commitContent(connection, editorInfo, uri, mimeType);
                 } catch (RuntimeException exception) {
+                    UiSupport.logFailure(Log.DEBUG, UiSupport.TAG_SHARE,
+                            "commitContentFallback", exception, "itemId=" + item.getId());
                     committed = false;
                 }
                 if (ImageSendPolicy.afterCommit(committed)
@@ -1183,12 +1572,13 @@ public class EmojiInputMethodService extends InputMethodService {
                 shareImage(editorInfo, uri, mimeType, "当前输入框不支持此图片");
             }
         } catch (Exception exception) {
+            UiSupport.logFailure(Log.WARN, UiSupport.TAG_SHARE,
+                    "sendEmoji", exception, "itemId=" + item.getId());
             showResult("所选表情不可用");
             reloadCatalogAsync();
         }
     }
 
-// 方法作用：创建并发起图片分享流程（shareSelectedManually）。
     private void shareSelectedManually() {
         EmojiCatalog.Item item = selectedItem();
         if (item == null) {
@@ -1202,11 +1592,12 @@ public class EmojiInputMethodService extends InputMethodService {
                     item.getMimeType(),
                     null);
         } catch (Exception exception) {
+            UiSupport.logFailure(Log.WARN, UiSupport.TAG_SHARE,
+                    "shareSelectedManually", exception, "itemId=" + item.getId());
             showResult("所选表情不可用");
         }
     }
 
-// 方法作用：创建并发起图片分享流程（shareImage）。
     private void shareImage(
             EditorInfo editorInfo,
             Uri uri,
@@ -1218,20 +1609,20 @@ public class EmojiInputMethodService extends InputMethodService {
         if (result == ImageShareSender.Result.TARGET_STARTED) {
             showShareResult(pathReason, "已打开目标应用分享");
         } else if (result == ImageShareSender.Result.CHOOSER_STARTED) {
+            Log.d(UiSupport.TAG_SHARE, "shareImage reason=目标应用不可用 fallback=chooser");
             showShareResult(pathReason, TextUtils.isEmpty(targetPackage)
                     ? "无法识别当前应用，已打开系统选择器"
                     : "目标应用不支持图片分享，已打开系统选择器");
         } else {
+            Log.e(UiSupport.TAG_SHARE, "shareImage reason=目标应用不可用");
             showShareResult(pathReason, "图片分享启动失败");
         }
     }
 
-// 方法作用：显示或打开对应的交互界面（showShareResult）。
     private void showShareResult(String pathReason, String result) {
         showResult(TextUtils.isEmpty(pathReason) ? result : pathReason + "；" + result);
     }
 
-// 方法作用：把文本或富内容提交到当前输入连接（commitContent）。
     private boolean commitContent(
             InputConnection connection,
             EditorInfo editorInfo,
@@ -1247,7 +1638,6 @@ public class EmojiInputMethodService extends InputMethodService {
                 null);
     }
 
-// 方法作用：判断当前对象是否满足指定条件（supportsMimeType）。
     private boolean supportsMimeType(EditorInfo editorInfo, String mimeType) {
         return editorInfo != null && ImageSendPolicy.supportsMimeType(
                 EditorInfoCompat.getContentMimeTypes(editorInfo),
@@ -1255,7 +1645,6 @@ public class EmojiInputMethodService extends InputMethodService {
                 ClipDescription::compareMimeTypes);
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（updateCompatibilityStatus）。
     private void updateCompatibilityStatus(EditorInfo editorInfo) {
         if (compatibilityStatus == null) {
             return;
@@ -1272,17 +1661,14 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectedPack）。
     private EmojiCatalog.Pack selectedPack() {
         return catalog == null ? null : catalog.getPack(selectedPackId);
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectedItem）。
     private EmojiCatalog.Item selectedItem() {
         return findItem(selectedPack(), selectedItemId);
     }
 
-// 方法作用：根据输入条件查询并返回匹配结果（findItem）。
     private static EmojiCatalog.Item findItem(EmojiCatalog.Pack pack, String itemId) {
         if (pack != null && itemId != null) {
             for (EmojiCatalog.Item item : pack.getItems()) {
@@ -1294,152 +1680,86 @@ public class EmojiInputMethodService extends InputMethodService {
         return null;
     }
 
-// 方法作用：取得集合中第一个可用元素的标识（firstItemId）。
     private static String firstItemId(EmojiCatalog.Pack pack) {
         return pack == null || pack.getItems().isEmpty()
                 ? null : pack.getItems().get(0).getId();
     }
 
-// 方法作用：根据选择状态更新控件的颜色和样式（styleSelection）。
-    private void styleSelection(Button button, boolean selected) {
-        button.setBackgroundColor(selected ? selectedColor() : railColor());
-        button.setTextColor(selected ? selectedTextColor() : primaryTextColor());
-    }
-
-// 方法作用：创建统一样式的按钮并绑定点击监听器（button）。
-    private Button button(String text, String description, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setContentDescription(description);
-        button.setAllCaps(false);
-        button.setPadding(dp(3), 0, dp(3), 0);
-        button.setMinWidth(0);
-        button.setMinHeight(0);
-        button.setOnClickListener(listener);
-        return button;
-    }
-
-// 方法作用：创建统一样式的文本标签（label）。
     private TextView label(String text, int size) {
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextSize(size);
-        label.setTextColor(primaryTextColor());
-        label.setGravity(Gravity.CENTER);
-        if (textMode && customBackgroundActive) {
-            label.setShadowLayer(3f, 0f, 1f, Color.BLACK);
-        }
+        TextView label = UiSupport.makeLabel(this, text, size, primaryTextColor(), Gravity.CENTER);
+        applyCustomShadow(label);
         return label;
     }
 
-// 方法作用：更新对象状态或注册回调（setStatus）。
+    private void applyCustomShadow(TextView view) {
+        if (textMode && customBackgroundActive) {
+            view.setShadowLayer(3f, 0f, 1f, Color.BLACK);
+        } else {
+            view.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT);
+        }
+    }
+
     private void setStatus(String message) {
         if (compatibilityStatus != null) {
             compatibilityStatus.setText(message);
         }
     }
 
-// 方法作用：显示或打开对应的交互界面（showResult）。
     private void showResult(String message) {
         setStatus(message);
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
     }
 
-// 方法作用：处理 surfaceColor 对应的输入并返回或更新相关结果（surfaceColor）。
-    private int surfaceColor() {
-        return isNightMode() ? 0xff202124 : 0xffd9dde3;
-    }
-
-// 方法作用：在相关数据表示之间进行转换（toolbarColor）。
-    private int toolbarColor() {
-        return isNightMode() ? 0xff24262a : Color.WHITE;
-    }
-
-// 方法作用：处理 railColor 对应的输入并返回或更新相关结果（railColor）。
-    private int railColor() {
-        return isNightMode() ? 0xff242424 : 0xfff0f1f3;
-    }
-
-// 方法作用：根据候选条件选择并返回目标项（selectedColor）。
-    private int selectedColor() {
-        return isNightMode() ? 0xff35506f : 0xffdbeafe;
-    }
-
-// 方法作用：根据候选条件选择并返回目标项（selectedTextColor）。
-    private int selectedTextColor() {
-        return isNightMode() ? Color.WHITE : 0xff12345b;
-    }
-
-// 方法作用：处理 primaryTextColor 对应的输入并返回或更新相关结果（primaryTextColor）。
     private int primaryTextColor() {
         if (textMode && customBackgroundActive) {
             return Color.WHITE;
         }
-        return isNightMode() ? 0xfff2f2f2 : 0xff202124;
+        return UiSupport.primaryTextColor(this);
     }
 
-// 方法作用：处理 secondaryTextColor 对应的输入并返回或更新相关结果（secondaryTextColor）。
     private int secondaryTextColor() {
         if (textMode && customBackgroundActive) {
             return 0xddffffff;
         }
-        return isNightMode() ? 0xffb7b7b7 : 0xff686b70;
+        return UiSupport.secondaryTextColor(this);
     }
 
-// 方法作用：处理 unifiedLetterAreaBackground 对应的输入并返回或更新相关结果（unifiedLetterAreaBackground）。
-    private GradientDrawable unifiedLetterAreaBackground() {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(textMode && customBackgroundActive
-                ? 0x11000000
-                : (isNightMode() ? 0xff34363a : 0xfffafbfc));
-        background.setCornerRadius(textMode && customBackgroundActive ? 0f : dp(5));
-        return background;
+    private int letterKeyColor() {
+        if (customBackgroundActive) {
+            return 0x52000000;
+        }
+        return UiSupport.isNightMode(this) ? 0xff2d3139 : Color.WHITE;
     }
 
-// 方法作用：处理 borderlessKeyBackground 对应的输入并返回或更新相关结果（borderlessKeyBackground）。
-    private RippleDrawable borderlessKeyBackground() {
-        GradientDrawable content = new GradientDrawable();
-        content.setColor(Color.TRANSPARENT);
-        GradientDrawable mask = new GradientDrawable();
-        mask.setColor(Color.WHITE);
-        return new RippleDrawable(
-                ColorStateList.valueOf(isNightMode() ? 0x33ffffff : 0x22000000),
-                content,
-                mask);
+    private int letterKeyBorderColor() {
+        if (customBackgroundActive) {
+            return Color.TRANSPARENT;
+        }
+        return UiSupport.isNightMode(this) ? 0xff3b404b : 0xffdce3ed;
     }
 
-// 方法作用：处理 controlKeyBackground 对应的输入并返回或更新相关结果（controlKeyBackground）。
-    private RippleDrawable controlKeyBackground() {
-        GradientDrawable content = new GradientDrawable();
-        content.setColor(textMode && customBackgroundActive
-                ? 0x26000000
-                : (isNightMode() ? 0xff45484e : 0xffc7cdd5));
-        content.setCornerRadius(dp(5));
-        GradientDrawable mask = new GradientDrawable();
-        mask.setColor(Color.WHITE);
-        mask.setCornerRadius(dp(5));
-        return new RippleDrawable(
-                ColorStateList.valueOf(isNightMode() ? 0x33ffffff : 0x22000000),
-                content,
-                mask);
+    private int letterKeyShadowColor() {
+        if (customBackgroundActive) {
+            return Color.TRANSPARENT;
+        }
+        return UiSupport.isNightMode(this) ? 0xff0d0f12 : 0xffc2cbd8;
     }
 
-// 方法作用：判断当前对象是否满足指定条件（isNightMode）。
-    private boolean isNightMode() {
-        int mask = getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return mask == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+    private int controlKeyColor() {
+        if (customBackgroundActive) {
+            return 0x73000000;
+        }
+        return UiSupport.isNightMode(this) ? 0xff21242b : 0xffd5dde8;
     }
 
-// 方法作用：创建匹配父容器尺寸的布局参数（matchWrap）。
-    private LinearLayout.LayoutParams matchWrap() {
-        return new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
+    private int controlKeyShadowColor() {
+        if (customBackgroundActive) {
+            return Color.TRANSPARENT;
+        }
+        return UiSupport.isNightMode(this) ? 0xff0d0f12 : 0xffb3bece;
     }
 
-// 方法作用：处理 dp 对应的输入并返回或更新相关结果（dp）。
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return UiSupport.dp(this, value);
     }
 }

@@ -6,6 +6,8 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -14,10 +16,11 @@ import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.ViewConfiguration;
+import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
@@ -26,7 +29,6 @@ import android.widget.GridView;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -39,8 +41,8 @@ import androidx.core.content.ContextCompat;
 import com.example.myapplication.catalog.EmojiCatalog;
 import com.example.myapplication.catalog.LocalEmojiCatalogRepository;
 
-import java.io.IOException;
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -49,7 +51,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 整个应用的主界面功能的实现*/
+/** 图库管理主界面：全宽卡片网格、顶部分类胶囊栏与快捷操作底座。 */
 public class MainActivity extends AppCompatActivity {
     private static final int REQUEST_PICK_IMAGES = 1001;
     private static final int REQUEST_PICK_DIRECTORY = 1002;
@@ -58,163 +60,234 @@ public class MainActivity extends AppCompatActivity {
 
     private final ExecutorService importExecutor = Executors.newSingleThreadExecutor();
     private final List<Button> busyControls = new ArrayList<>();
-    private final List<Button> galleryControls = new ArrayList<>();
-    private final List<Button> packControls = new ArrayList<>();
+    private final Set<String> selectedItemIds = new LinkedHashSet<>();
 
-    private LinearLayout galleryRail;
+    private LinearLayout galleryStrip;
     private LinearLayout packStrip;
     private GridView emojiGrid;
     private EmojiGridAdapter gridAdapter;
     private LinearLayout batchDeleteBar;
+    private LinearLayout bottomDock;
     private TextView batchDeleteCount;
     private Button batchDeleteButton;
+    private Button batchToggleButton;
     private TextView emptyState;
     private TextView status;
+    private TextView headerSummary;
     private EmojiCatalog catalog;
     private String selectedGalleryId;
     private String selectedPackId;
-    private String lastGalleryTapId;
-    private long lastGalleryTapAt;
-    private String lastPackTapId;
-    private long lastPackTapAt;
+    private String lastTapKey;
+    private long lastTapAt;
     private boolean batchDeleteMode;
     private String batchDeletePackId;
-    private final Set<String> selectedItemIds = new LinkedHashSet<>();
     private boolean importBusy;
     private boolean openDirectoryAfterPermission;
 
-// 方法作用：按生命周期创建并初始化界面或服务状态（onCreate）。
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setTitle(R.string.app_name);
         setContentView(buildMainLayout());
         reloadCatalog(null, null);
     }
 
-// 方法作用：构建并更新用户界面内容（buildMainLayout）。
     private View buildMainLayout() {
         LinearLayout page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.HORIZONTAL);
-        page.setBackgroundColor(surfaceColor());
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(UiSupport.surfaceColor(this));
 
-        LinearLayout rail = new LinearLayout(this);
-        rail.setOrientation(LinearLayout.VERTICAL);
-        rail.setBackgroundColor(railColor());
-        rail.setPadding(dp(4), dp(6), dp(4), dp(6));
-        page.addView(rail, new LinearLayout.LayoutParams(dp(72),
-                ViewGroup.LayoutParams.MATCH_PARENT));
+        // 顶部现代应用栏：图标、标题摘要及云端/批量/设置入口。
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(UiSupport.toolbarColor(this));
+        topBar.setPadding(dp(14), dp(8), dp(12), dp(8));
 
-        TextView galleryLabel = compactLabel("图库");
-        rail.addView(galleryLabel, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
+        ImageView appIcon = new ImageView(this);
+        appIcon.setImageResource(R.mipmap.emoji_king_icon);
+        appIcon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(34), dp(34));
+        iconParams.rightMargin = dp(10);
+        topBar.addView(appIcon, iconParams);
 
-        ScrollView galleryScroll = new ScrollView(this);
-        galleryScroll.setFillViewport(true);
-        galleryRail = new LinearLayout(this);
-        galleryRail.setOrientation(LinearLayout.VERTICAL);
-        galleryScroll.addView(galleryRail, matchWrap());
-        rail.addView(galleryScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout titleGroup = new LinearLayout(this);
+        titleGroup.setOrientation(LinearLayout.VERTICAL);
+        TextView appTitle = UiSupport.makeLabel(
+                this, getString(R.string.app_name), 18,
+                UiSupport.primaryTextColor(this), Gravity.START | Gravity.CENTER_VERTICAL);
+        appTitle.setTypeface(null, Typeface.BOLD);
+        titleGroup.addView(appTitle, UiSupport.matchWrap());
 
-        Button addGallery = compactButton("+", "新建图库", view -> showCreateGalleryDialog());
-        busyControls.add(addGallery);
-        rail.addView(addGallery, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        headerSummary = UiSupport.makeLabel(
+                this, "本地图库", 11,
+                UiSupport.secondaryTextColor(this), Gravity.START | Gravity.CENTER_VERTICAL);
+        headerSummary.setSingleLine(true);
+        headerSummary.setEllipsize(TextUtils.TruncateAt.END);
+        titleGroup.addView(headerSummary, UiSupport.matchWrap());
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleParams.rightMargin = dp(8);
+        topBar.addView(titleGroup, titleParams);
 
-        Button settingsButton = compactButton("设置", "图库与输入法设置", view -> showSettings());
+        batchToggleButton = headerChip("批量", "批量管理当前表情包", view -> toggleBatchDeleteAction());
+        Button cloudButton = headerChip("云端", "打开云端图片管理",
+                view -> startActivity(new Intent(this, CloudActivity.class)));
+        Button settingsButton = headerChip("设置", "图库与输入法设置", view -> showSettings());
+        busyControls.add(batchToggleButton);
+        busyControls.add(cloudButton);
         busyControls.add(settingsButton);
-        rail.addView(settingsButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
 
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        page.addView(content, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        chipParams.leftMargin = dp(6);
+        topBar.addView(batchToggleButton, new LinearLayout.LayoutParams(chipParams));
+        topBar.addView(cloudButton, new LinearLayout.LayoutParams(chipParams));
+        topBar.addView(settingsButton, new LinearLayout.LayoutParams(chipParams));
+        page.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
+        // 图库横向切换条（长按或双击可重命名/删除）。
+        HorizontalScrollView galleryScroll = new HorizontalScrollView(this);
+        galleryScroll.setHorizontalScrollBarEnabled(false);
+        galleryScroll.setBackgroundColor(UiSupport.toolbarColor(this));
+        galleryStrip = new LinearLayout(this);
+        galleryStrip.setOrientation(LinearLayout.HORIZONTAL);
+        galleryStrip.setGravity(Gravity.CENTER_VERTICAL);
+        galleryStrip.setPadding(dp(12), dp(2), dp(12), dp(6));
+        galleryScroll.addView(galleryStrip, UiSupport.wrapMatch());
+        page.addView(galleryScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
+
+        // 当前图库下的表情包胶囊条（长按或双击可管理）。
         HorizontalScrollView packScroll = new HorizontalScrollView(this);
         packScroll.setHorizontalScrollBarEnabled(false);
+        packScroll.setBackgroundColor(UiSupport.toolbarColor(this));
         packStrip = new LinearLayout(this);
         packStrip.setOrientation(LinearLayout.HORIZONTAL);
-        packStrip.setPadding(dp(4), dp(4), dp(4), dp(4));
-        packScroll.addView(packStrip, wrapMatch());
-        content.addView(packScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(68)));
+        packStrip.setGravity(Gravity.CENTER_VERTICAL);
+        packStrip.setPadding(dp(12), dp(2), dp(12), dp(8));
+        packScroll.addView(packStrip, UiSupport.wrapMatch());
+        page.addView(packScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
 
-        batchDeleteBar = new LinearLayout(this);
-        batchDeleteBar.setGravity(Gravity.CENTER_VERTICAL);
-        batchDeleteBar.setPadding(dp(8), dp(2), dp(8), dp(2));
-        batchDeleteCount = compactLabel("已选择 0 项");
-        batchDeleteCount.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        batchDeleteBar.addView(batchDeleteCount, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        Button cancelBatchDelete = compactButton(
-                "取消", "退出批量删除模式", view -> exitBatchDeleteMode());
-        batchDeleteBar.addView(cancelBatchDelete, new LinearLayout.LayoutParams(dp(80), dp(48)));
-        batchDeleteButton = compactButton(
-                "删除", "删除已勾选表情包", view -> confirmBatchDeleteItems());
-        batchDeleteBar.addView(batchDeleteButton, new LinearLayout.LayoutParams(dp(80), dp(48)));
-        busyControls.add(cancelBatchDelete);
-        busyControls.add(batchDeleteButton);
-        batchDeleteBar.setVisibility(View.GONE);
-        content.addView(batchDeleteBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+        page.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
 
-        LinearLayout gridArea = new LinearLayout(this);
-        gridArea.setOrientation(LinearLayout.VERTICAL);
+        // 主体全宽卡片网格。
         FrameLayout gridFrame = new FrameLayout(this);
         emojiGrid = new GridView(this);
-        emojiGrid.setNumColumns(4);
+        emojiGrid.setNumColumns(UiSupport.isLandscape(this) ? 6 : 4);
         emojiGrid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
-        emojiGrid.setHorizontalSpacing(dp(4));
-        emojiGrid.setVerticalSpacing(dp(4));
-        emojiGrid.setPadding(dp(6), dp(6), dp(6), dp(6));
+        emojiGrid.setHorizontalSpacing(dp(10));
+        emojiGrid.setVerticalSpacing(dp(10));
+        emojiGrid.setPadding(dp(12), dp(12), dp(12), dp(12));
         emojiGrid.setClipToPadding(false);
-        gridAdapter = new EmojiGridAdapter(this, 92, 76);
+        gridAdapter = new EmojiGridAdapter(this, 96, 76);
         emojiGrid.setAdapter(gridAdapter);
         emojiGrid.setOnItemClickListener((parent, view, position, id) -> {
             EmojiCatalog.Item item = gridAdapter.getItem(position);
             if (batchDeleteMode) {
                 toggleBatchDeleteItem(item);
             } else {
-                showItemActions(item);
+                showItemPreviewDialog(item);
             }
         });
-        gridFrame.addView(emojiGrid, matchMatch());
+        gridFrame.addView(emojiGrid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        emptyState = new TextView(this);
-        emptyState.setTextColor(secondaryTextColor());
-        emptyState.setTextSize(15);
-        emptyState.setGravity(Gravity.CENTER);
-        gridFrame.addView(emptyState, matchMatch());
+        emptyState = UiSupport.makeLabel(
+                this, "", 14, UiSupport.secondaryTextColor(this), Gravity.CENTER);
+        emptyState.setPadding(dp(24), dp(24), dp(24), dp(24));
+        gridFrame.addView(emptyState, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         emojiGrid.setEmptyView(emptyState);
-        gridArea.addView(gridFrame, new LinearLayout.LayoutParams(
+        page.addView(gridFrame, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        Button addImages = compactButton("+", "向当前表情包添加图片", view -> openImagePicker());
-        busyControls.add(addImages);
-        LinearLayout importBar = new LinearLayout(this);
-        importBar.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        importBar.setPadding(dp(6), dp(4), dp(6), dp(4));
-        importBar.addView(addImages, new LinearLayout.LayoutParams(dp(76), dp(76)));
-        gridArea.addView(importBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(84)));
-        content.addView(gridArea, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // 批量删除模式上下文操作栏。
+        batchDeleteBar = new LinearLayout(this);
+        batchDeleteBar.setGravity(Gravity.CENTER_VERTICAL);
+        batchDeleteBar.setBackgroundColor(UiSupport.selectedColor(this));
+        batchDeleteBar.setPadding(dp(14), dp(8), dp(12), dp(8));
+        batchDeleteCount = UiSupport.makeLabel(
+                this, "已选择 0 项", 13, UiSupport.selectedTextColor(this),
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        batchDeleteCount.setTypeface(null, Typeface.BOLD);
+        batchDeleteBar.addView(batchDeleteCount, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
-        status = new TextView(this);
-        status.setTextColor(secondaryTextColor());
-        status.setTextSize(12);
-        status.setGravity(Gravity.CENTER_VERTICAL);
+        Button selectAllBtn = headerChip("全选", "全选当前表情包", view -> selectAllBatchItems());
+        Button cancelBatchDelete = headerChip("取消", "退出批量删除模式", view -> exitBatchDeleteMode());
+        LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        actionParams.rightMargin = dp(6);
+        batchDeleteBar.addView(selectAllBtn, new LinearLayout.LayoutParams(actionParams));
+        batchDeleteBar.addView(cancelBatchDelete, new LinearLayout.LayoutParams(actionParams));
+
+        batchDeleteButton = UiSupport.makeButton(
+                this, "删除", "删除已勾选表情包", view -> confirmBatchDeleteItems());
+        batchDeleteButton.setTextSize(13);
+        batchDeleteButton.setTypeface(null, Typeface.BOLD);
+        batchDeleteButton.setTextColor(UiSupport.dangerTextColor(this));
+        batchDeleteButton.setPadding(dp(14), 0, dp(14), 0);
+        batchDeleteButton.setBackground(UiSupport.roundedRipple(
+                this, UiSupport.dangerSurfaceColor(this), Color.TRANSPARENT, 0, dp(18)));
+        batchDeleteBar.addView(batchDeleteButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        busyControls.add(selectAllBtn);
+        busyControls.add(cancelBatchDelete);
+        busyControls.add(batchDeleteButton);
+        batchDeleteBar.setVisibility(View.GONE);
+        page.addView(batchDeleteBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
+
+        // 常规模式底部操作底座。
+        bottomDock = new LinearLayout(this);
+        bottomDock.setOrientation(LinearLayout.HORIZONTAL);
+        bottomDock.setGravity(Gravity.CENTER_VERTICAL);
+        bottomDock.setBackgroundColor(UiSupport.toolbarColor(this));
+        bottomDock.setElevation(dp(4));
+        bottomDock.setPadding(dp(14), dp(8), dp(14), dp(10));
+
+        status = UiSupport.makeLabel(
+                this, "", 12, UiSupport.secondaryTextColor(this),
+                Gravity.START | Gravity.CENTER_VERTICAL);
         status.setSingleLine(true);
         status.setEllipsize(TextUtils.TruncateAt.END);
-        status.setPadding(dp(10), 0, dp(10), 0);
-        content.addView(status, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
+        LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        statusParams.rightMargin = dp(10);
+        bottomDock.addView(status, statusParams);
+
+        Button addImages = UiSupport.makeButton(
+                this, "+ 导入图片", "向当前表情包添加图片", view -> openImagePicker());
+        addImages.setTextSize(14);
+        addImages.setTypeface(null, Typeface.BOLD);
+        addImages.setTextColor(Color.WHITE);
+        addImages.setPadding(dp(18), 0, dp(18), 0);
+        addImages.setElevation(dp(3));
+        addImages.setBackground(UiSupport.gradientRipple(
+                this, UiSupport.accentColor(this), UiSupport.accentEndColor(this), dp(21)));
+        busyControls.add(addImages);
+        bottomDock.addView(addImages, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+        page.addView(bottomDock, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
+
         return page;
     }
 
-// 方法作用：按生命周期释放线程、监听器和其他资源（onDestroy）。
+    private Button headerChip(String text, String description, View.OnClickListener listener) {
+        Button button = UiSupport.makeButton(this, text, description, listener);
+        button.setTextSize(12);
+        button.setSingleLine(true);
+        button.setPadding(dp(11), 0, dp(11), 0);
+        button.setTextColor(UiSupport.primaryTextColor(this));
+        button.setBackground(UiSupport.roundedRipple(
+                this, UiSupport.subtleFillColor(this), Color.TRANSPARENT, 0, dp(16)));
+        return button;
+    }
+
     @Override
     protected void onDestroy() {
         importExecutor.shutdownNow();
@@ -224,7 +297,6 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
-// 方法作用：在页面恢复时重新加载需要同步的状态（onResume）。
     @Override
     protected void onResume() {
         super.onResume();
@@ -233,42 +305,33 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（reloadCatalog）。
     private void reloadCatalog(String preferredGalleryId, String preferredPackId) {
         clearBatchDeleteState();
-        clearTapTracking();
+        lastTapKey = null;
+        lastTapAt = 0L;
         try {
             catalog = EmojiFileStore.getCatalog(this);
             EmojiSelectionStore.Selection saved = EmojiSelectionStore.resolve(this, catalog);
-            String galleryId = containsGallery(preferredGalleryId)
+            String galleryId = findGallery(preferredGalleryId) != null
                     ? preferredGalleryId
                     : saved.getGallery() == null ? null : saved.getGallery().getId();
             selectGallery(galleryId, preferredPackId == null
-                    ? saved.getPack() == null ? null : saved.getPack().getId()
+                    ? (saved.getPack() == null ? null : saved.getPack().getId())
                     : preferredPackId);
         } catch (Exception exception) {
+            UiSupport.logFailure(Log.ERROR, UiSupport.TAG_CATALOG, "reloadCatalog", exception, null);
             catalog = null;
             selectedGalleryId = null;
             selectedPackId = null;
-            galleryRail.removeAllViews();
+            galleryStrip.removeAllViews();
             packStrip.removeAllViews();
             gridAdapter.setItems(Collections.emptyList());
             emptyState.setText("表情库读取失败");
-            status.setText(getString(
-                    R.string.catalog_load_failure,
-                    readableMessage(exception)));
+            headerSummary.setText("读取失败");
+            status.setText(getString(R.string.catalog_load_failure, UiSupport.readableMessage(exception)));
         }
     }
 
-// 方法作用：删除目标数据并清理相关引用或临时文件（clearTapTracking）。
-    private void clearTapTracking() {
-        lastGalleryTapId = null;
-        lastGalleryTapAt = 0L;
-        lastPackTapId = null;
-        lastPackTapAt = 0L;
-    }
-
-// 方法作用：根据候选条件选择并返回目标项（selectGallery）。
     private void selectGallery(String galleryId, String preferredPackId) {
         if (catalog == null || catalog.getGalleries().isEmpty()) {
             return;
@@ -290,7 +353,6 @@ public class MainActivity extends AppCompatActivity {
         renderGrid();
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectPack）。
     private void selectPack(String packId) {
         if (catalog == null || !catalog.galleryContainsPack(selectedGalleryId, packId)) {
             return;
@@ -301,66 +363,95 @@ public class MainActivity extends AppCompatActivity {
         renderGrid();
     }
 
-// 方法作用：构建并更新用户界面内容（renderGalleries）。
     private void renderGalleries() {
-        galleryRail.removeAllViews();
-        galleryControls.clear();
+        galleryStrip.removeAllViews();
         for (EmojiCatalog.Gallery gallery : catalog.getGalleries()) {
-            Button button = compactButton(
+            boolean selected = gallery.getId().equals(selectedGalleryId);
+            Button button = UiSupport.makeButton(
+                    this,
                     gallery.getName(),
-                    "选择图库" + gallery.getName(),
+                    "选择图库" + gallery.getName() + "，长按可管理",
                     view -> handleGalleryTap(gallery));
-            button.setMaxLines(2);
-            button.setEllipsize(TextUtils.TruncateAt.END);
-            button.setTextSize(11);
-            styleSelection(button, gallery.getId().equals(selectedGalleryId));
-            button.setEnabled(!importBusy);
-            galleryControls.add(button);
-            galleryRail.addView(button, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
-        }
-    }
-
-// 方法作用：构建并更新用户界面内容（renderPacks）。
-    private void renderPacks() {
-        packStrip.removeAllViews();
-        packControls.clear();
-        List<EmojiCatalog.Pack> packs = catalog.getPacksForGallery(selectedGalleryId);
-        for (EmojiCatalog.Pack pack : packs) {
-            Button button = compactButton(
-                    pack.getName(),
-                    "选择表情包" + pack.getName(),
-                    view -> handlePackTap(pack));
-            button.setMaxLines(2);
+            button.setOnLongClickListener(view -> {
+                showGalleryMenu(gallery);
+                return true;
+            });
+            button.setSingleLine(true);
             button.setEllipsize(TextUtils.TruncateAt.END);
             button.setTextSize(12);
-            styleSelection(button, pack.getId().equals(selectedPackId));
+            button.setMaxWidth(dp(128));
+            button.setPadding(dp(12), 0, dp(12), 0);
+            if (selected) {
+                button.setTypeface(null, Typeface.BOLD);
+                button.setTextColor(Color.WHITE);
+                button.setBackground(UiSupport.gradientRipple(
+                        this, UiSupport.accentColor(this), UiSupport.accentEndColor(this), dp(16)));
+            } else {
+                button.setTypeface(null, Typeface.NORMAL);
+                button.setTextColor(UiSupport.secondaryTextColor(this));
+                button.setBackground(UiSupport.roundedRipple(
+                        this, UiSupport.railColor(this), Color.TRANSPARENT, 0, dp(16)));
+            }
             button.setEnabled(!importBusy);
-            packControls.add(button);
-            packStrip.addView(button, new LinearLayout.LayoutParams(dp(76), dp(60)));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            params.rightMargin = dp(6);
+            galleryStrip.addView(button, params);
         }
-        if (packs.isEmpty()) {
-            TextView empty = compactLabel("暂无表情包");
-            empty.setTextColor(secondaryTextColor());
-            packStrip.addView(empty, new LinearLayout.LayoutParams(dp(160), dp(60)));
-        }
-        Button addPack = compactButton("+", "添加表情包", view -> showAddPackMenu());
-        packControls.add(addPack);
-        addPack.setEnabled(!importBusy);
-        packStrip.addView(addPack, new LinearLayout.LayoutParams(dp(60), dp(60)));
+        Button addGallery = headerChip("+ 图库", "新建图库", view -> showCreateGalleryDialog());
+        addGallery.setEnabled(!importBusy);
+        galleryStrip.addView(addGallery, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
     }
 
-// 方法作用：构建并更新用户界面内容（renderGrid）。
+    private void renderPacks() {
+        packStrip.removeAllViews();
+        List<EmojiCatalog.Pack> packs = catalog.getPacksForGallery(selectedGalleryId);
+        for (EmojiCatalog.Pack pack : packs) {
+            boolean selected = pack.getId().equals(selectedPackId);
+            Button button = UiSupport.makeButton(
+                    this,
+                    pack.getName() + " · " + pack.getItems().size(),
+                    "选择表情包" + pack.getName() + "，长按可管理",
+                    view -> handlePackTap(pack));
+            button.setOnLongClickListener(view -> {
+                showPackMenu(pack);
+                return true;
+            });
+            button.setSingleLine(true);
+            button.setEllipsize(TextUtils.TruncateAt.END);
+            button.setTextSize(12);
+            button.setMaxWidth(dp(156));
+            button.setPadding(dp(12), 0, dp(12), 0);
+            UiSupport.stylePillTab(this, button, selected, UiSupport.cardColor(this));
+            button.setEnabled(!importBusy);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34));
+            params.rightMargin = dp(6);
+            packStrip.addView(button, params);
+        }
+        if (packs.isEmpty()) {
+            TextView empty = UiSupport.makeLabel(
+                    this, "暂无表情包", 12, UiSupport.secondaryTextColor(this), Gravity.CENTER);
+            empty.setPadding(dp(6), 0, dp(8), 0);
+            packStrip.addView(empty, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        }
+        Button addPack = headerChip("+ 表情包", "添加表情包", view -> showAddPackMenu());
+        addPack.setEnabled(!importBusy);
+        packStrip.addView(addPack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+    }
+
     private void renderGrid() {
         EmojiCatalog.Pack pack = selectedPack();
         if (pack == null) {
             gridAdapter.setItems(Collections.emptyList());
             gridAdapter.setSelectionMode(false, Collections.emptySet());
             updateBatchDeleteBar();
-            emptyState.setText("当前图库没有表情包\n点击“+ 表情包”添加");
-            status.setText(getString(
-                    R.string.catalog_empty_status,
-                    selectedGalleryName()));
+            emptyState.setText("当前图库没有表情包\n点击上方“+ 表情包”添加");
+            headerSummary.setText(getString(R.string.catalog_empty_status, selectedGalleryName()));
+            status.setText("长按图库可重命名或删除");
             return;
         }
         gridAdapter.setItems(pack.getItems());
@@ -368,25 +459,55 @@ public class MainActivity extends AppCompatActivity {
         gridAdapter.setSelectionMode(selectionActive,
                 selectionActive ? selectedItemIds : Collections.emptySet());
         updateBatchDeleteBar();
-        emptyState.setText("当前表情包为空\n点击“+ 图片”导入");
-        status.setText(getString(
+        emptyState.setText("当前表情包为空\n点击右下角“+ 导入图片”导入");
+        String summary = getString(
                 R.string.catalog_pack_status,
                 selectedGalleryName(),
                 pack.getName(),
-                pack.getItems().size()));
+                pack.getItems().size());
+        headerSummary.setText(summary);
+        status.setText(pack.getName() + " · " + pack.getItems().size() + " 张（长按标签可管理）");
     }
 
-// 方法作用：显示或打开对应的交互界面（showAddPackMenu）。
+    private void toggleBatchDeleteAction() {
+        if (batchDeleteMode) {
+            exitBatchDeleteMode();
+            return;
+        }
+        EmojiCatalog.Pack pack = selectedPack();
+        if (pack == null) {
+            UiSupport.toast(this, "请先选择表情包");
+            return;
+        }
+        enterBatchDeleteMode(pack);
+    }
+
+    private void selectAllBatchItems() {
+        EmojiCatalog.Pack pack = selectedPack();
+        if (!batchDeleteMode || pack == null) {
+            return;
+        }
+        if (selectedItemIds.size() == pack.getItems().size()) {
+            selectedItemIds.clear();
+        } else {
+            for (EmojiCatalog.Item item : pack.getItems()) {
+                selectedItemIds.add(item.getId());
+            }
+        }
+        gridAdapter.setSelectionMode(true, selectedItemIds);
+        updateBatchDeleteBar();
+    }
+
     private void showAddPackMenu() {
         if (catalog == null) {
             return;
         }
         new AlertDialog.Builder(this)
                 .setTitle("添加表情包")
-                .setItems(new String[]{"新建多个表情包", "将已有表情包加入当前图库"},
+                .setItems(new String[]{"新建表情包", "将已有表情包加入当前图库"},
                         (dialog, which) -> {
                             if (which == 0) {
-                                showBatchCreatePackDialog();
+                                showCreatePacksDialog();
                             } else {
                                 showLinkExistingPacksDialog();
                             }
@@ -394,61 +515,84 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showBatchCreatePackDialog）。
-    private void showBatchCreatePackDialog() {
-        EditText input = dialogInput("每行一个表情包名称", "常用\n收藏\n动图", true);
-        new AlertDialog.Builder(this)
-                .setTitle("新建多个表情包")
-                .setView(wrapDialogInput(input))
-                .setNegativeButton("取消", null)
-                .setPositiveButton("下一步", (dialog, which) -> {
-                    List<String> names = nonEmptyLines(input.getText().toString());
-                    if (names.isEmpty()) {
-                        toast("请至少输入一个名称");
-                    } else {
-                        showGalleryTargetsDialog(names);
-                    }
-                })
-                .show();
-    }
+    private void showCreatePacksDialog() {
+        EditText input = dialogInput("输入表情包名称（换行可一次建多个）", "", true);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(10), dp(20), dp(4));
 
-// 方法作用：显示或打开对应的交互界面（showGalleryTargetsDialog）。
-    private void showGalleryTargetsDialog(List<String> packNames) {
+        TextView helper = UiSupport.makeLabel(
+                this,
+                "每行输入一个名称，可直接创建单个或多个表情包",
+                12,
+                UiSupport.secondaryTextColor(this),
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams helperParams = UiSupport.matchWrap();
+        helperParams.bottomMargin = dp(8);
+        body.addView(helper, helperParams);
+        body.addView(input, UiSupport.matchWrap());
+
         List<EmojiCatalog.Gallery> galleries = catalog.getGalleries();
-        String[] labels = new String[galleries.size()];
-        boolean[] checked = new boolean[galleries.size()];
-        for (int index = 0; index < galleries.size(); index++) {
-            labels[index] = galleries.get(index).getName();
-            checked[index] = galleries.get(index).getId().equals(selectedGalleryId);
+        List<android.widget.CheckBox> galleryChecks = new ArrayList<>();
+        if (galleries.size() > 1) {
+            TextView targetLabel = UiSupport.makeLabel(
+                    this, "添加到图库", 12, UiSupport.secondaryTextColor(this),
+                    Gravity.START | Gravity.CENTER_VERTICAL);
+            targetLabel.setTypeface(null, Typeface.BOLD);
+            LinearLayout.LayoutParams labelParams = UiSupport.matchWrap();
+            labelParams.topMargin = dp(12);
+            labelParams.bottomMargin = dp(4);
+            body.addView(targetLabel, labelParams);
+
+            for (EmojiCatalog.Gallery gallery : galleries) {
+                android.widget.CheckBox check = new android.widget.CheckBox(this);
+                check.setText(gallery.getName());
+                check.setTextSize(13);
+                check.setTextColor(UiSupport.primaryTextColor(this));
+                check.setChecked(gallery.getId().equals(selectedGalleryId));
+                galleryChecks.add(check);
+                body.addView(check, UiSupport.matchWrap());
+            }
         }
+
         new AlertDialog.Builder(this)
-                .setTitle("选择目标图库")
-                .setMultiChoiceItems(labels, checked, (dialog, which, value) -> checked[which] = value)
+                .setTitle("新建表情包")
+                .setView(body)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("创建", (dialog, which) -> {
+                    List<String> names = nonEmptyLines(input.getText().toString());
+                    if (names.isEmpty()) {
+                        UiSupport.toast(this, "请至少输入一个名称");
+                        return;
+                    }
                     List<String> targetIds = new ArrayList<>();
-                    for (int index = 0; index < checked.length; index++) {
-                        if (checked[index]) {
-                            targetIds.add(galleries.get(index).getId());
+                    if (galleries.size() <= 1) {
+                        if (selectedGalleryId != null) {
+                            targetIds.add(selectedGalleryId);
+                        }
+                    } else {
+                        for (int index = 0; index < galleryChecks.size(); index++) {
+                            if (galleryChecks.get(index).isChecked()) {
+                                targetIds.add(galleries.get(index).getId());
+                            }
                         }
                     }
                     if (targetIds.isEmpty()) {
-                        toast("请至少选择一个图库");
+                        UiSupport.toast(this, "请至少选择一个图库");
                         return;
                     }
                     try {
                         List<EmojiCatalog.Pack> created = EmojiFileStore.createPacks(
-                                this, targetIds, packNames);
+                                this, targetIds, names);
                         String preferred = created.isEmpty() ? null : created.get(0).getId();
                         reloadCatalog(selectedGalleryId, preferred);
                     } catch (Exception exception) {
-                        operationFailed("创建失败", exception);
+                        operationFailed(UiSupport.TAG_CATALOG, "createPacks", "创建失败", exception);
                     }
                 })
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showLinkExistingPacksDialog）。
     private void showLinkExistingPacksDialog() {
         List<EmojiCatalog.Pack> candidates = new ArrayList<>();
         for (EmojiCatalog.Pack pack : catalog.getPacks()) {
@@ -457,7 +601,7 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         if (candidates.isEmpty()) {
-            toast("没有可加入的其他表情包");
+            UiSupport.toast(this, "没有可加入的其他表情包");
             return;
         }
         String[] labels = new String[candidates.size()];
@@ -477,75 +621,62 @@ public class MainActivity extends AppCompatActivity {
                         }
                     }
                     if (ids.isEmpty()) {
-                        toast("请至少选择一个表情包");
+                        UiSupport.toast(this, "请至少选择一个表情包");
                         return;
                     }
                     try {
                         EmojiFileStore.linkPacksToGallery(this, selectedGalleryId, ids);
                         reloadCatalog(selectedGalleryId, ids.get(0));
                     } catch (Exception exception) {
-                        operationFailed("加入失败", exception);
+                        operationFailed(UiSupport.TAG_CATALOG, "linkPacks", "加入失败", exception);
                     }
                 })
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showCreateGalleryDialog）。
     private void showCreateGalleryDialog() {
         showTextDialog("新建图库", "图库名称", "", value -> {
             try {
                 EmojiCatalog.Gallery gallery = EmojiFileStore.createGallery(this, value);
                 reloadCatalog(gallery.getId(), null);
             } catch (Exception exception) {
-                operationFailed("新建失败", exception);
+                operationFailed(UiSupport.TAG_CATALOG, "createGallery", "新建失败", exception);
             }
         });
     }
 
-// 方法作用：执行该操作的业务流程并处理结果（handleGalleryTap）。
     private void handleGalleryTap(EmojiCatalog.Gallery gallery) {
         if (batchDeleteMode) {
             exitBatchDeleteMode();
         }
-        boolean doubleTap = isDoubleTap(gallery.getId(), true);
+        boolean doubleTap = isDoubleTap("g:" + gallery.getId());
         selectGallery(gallery.getId(), null);
         if (doubleTap) {
             showGalleryMenu(gallery);
         }
     }
 
-// 方法作用：执行该操作的业务流程并处理结果（handlePackTap）。
     private void handlePackTap(EmojiCatalog.Pack pack) {
         if (batchDeleteMode) {
             exitBatchDeleteMode();
         }
-        boolean doubleTap = isDoubleTap(pack.getId(), false);
+        boolean doubleTap = isDoubleTap("p:" + pack.getId());
         selectPack(pack.getId());
         if (doubleTap) {
             showPackMenu(pack);
         }
     }
 
-    /** 在选择栏重绘后仍保持双击判定的时间和对象一致。 */
-// 方法作用：判断当前对象是否满足指定条件（isDoubleTap）。
-    private boolean isDoubleTap(String itemId, boolean gallery) {
+    private boolean isDoubleTap(String tapKey) {
         long now = SystemClock.uptimeMillis();
-        String previousId = gallery ? lastGalleryTapId : lastPackTapId;
-        long previousAt = gallery ? lastGalleryTapAt : lastPackTapAt;
-        boolean matched = itemId.equals(previousId)
-                && now >= previousAt
-                && now - previousAt <= ViewConfiguration.getDoubleTapTimeout();
-        if (gallery) {
-            lastGalleryTapId = matched ? null : itemId;
-            lastGalleryTapAt = matched ? 0L : now;
-        } else {
-            lastPackTapId = matched ? null : itemId;
-            lastPackTapAt = matched ? 0L : now;
-        }
+        boolean matched = tapKey.equals(lastTapKey)
+                && now >= lastTapAt
+                && now - lastTapAt <= ViewConfiguration.getDoubleTapTimeout();
+        lastTapKey = matched ? null : tapKey;
+        lastTapAt = matched ? 0L : now;
         return matched;
     }
 
-// 方法作用：显示或打开对应的交互界面（showGalleryMenu）。
     private void showGalleryMenu(EmojiCatalog.Gallery gallery) {
         new AlertDialog.Builder(this)
                 .setTitle(gallery.getName())
@@ -556,7 +687,7 @@ public class MainActivity extends AppCompatActivity {
                                 EmojiFileStore.renameGallery(this, gallery.getId(), value);
                                 reloadCatalog(gallery.getId(), selectedPackId);
                             } catch (Exception exception) {
-                                operationFailed("重命名失败", exception);
+                                operationFailed(UiSupport.TAG_CATALOG, "renameGallery", "重命名失败", exception);
                             }
                         });
                     } else {
@@ -566,7 +697,6 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：处理 confirmDeleteGallery 对应的输入并返回或更新相关结果（confirmDeleteGallery）。
     private void confirmDeleteGallery(EmojiCatalog.Gallery gallery) {
         new AlertDialog.Builder(this)
                 .setTitle("删除图库")
@@ -577,13 +707,12 @@ public class MainActivity extends AppCompatActivity {
                         EmojiFileStore.deleteGallery(this, gallery.getId());
                         reloadCatalog(null, null);
                     } catch (Exception exception) {
-                        operationFailed("删除失败", exception);
+                        operationFailed(UiSupport.TAG_CATALOG, "deleteGallery", "删除失败", exception);
                     }
                 })
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showPackMenu）。
     private void showPackMenu(EmojiCatalog.Pack pack) {
         new AlertDialog.Builder(this)
                 .setTitle(pack.getName())
@@ -600,10 +729,9 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：处理 enterBatchDeleteMode 对应的输入并返回或更新相关结果（enterBatchDeleteMode）。
     private void enterBatchDeleteMode(EmojiCatalog.Pack pack) {
         if (pack.getItems().isEmpty()) {
-            toast("当前类没有可删除的表情包");
+            UiSupport.toast(this, "当前类没有可删除的表情包");
             return;
         }
         batchDeleteMode = true;
@@ -612,7 +740,6 @@ public class MainActivity extends AppCompatActivity {
         renderGrid();
     }
 
-// 方法作用：切换键盘模式并刷新相关界面（toggleBatchDeleteItem）。
     private void toggleBatchDeleteItem(EmojiCatalog.Item item) {
         if (!selectedItemIds.add(item.getId())) {
             selectedItemIds.remove(item.getId());
@@ -621,29 +748,27 @@ public class MainActivity extends AppCompatActivity {
         updateBatchDeleteBar();
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（updateBatchDeleteBar）。
     private void updateBatchDeleteBar() {
-        if (batchDeleteBar == null) {
+        if (batchDeleteBar == null || bottomDock == null) {
             return;
         }
-        boolean visible = batchDeleteMode;
-        batchDeleteBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        batchDeleteBar.setVisibility(batchDeleteMode ? View.VISIBLE : View.GONE);
+        bottomDock.setVisibility(batchDeleteMode ? View.GONE : View.VISIBLE);
         batchDeleteCount.setText("已选择 " + selectedItemIds.size() + " 项");
         batchDeleteButton.setEnabled(!selectedItemIds.isEmpty() && !importBusy);
+        if (batchToggleButton != null) {
+            batchToggleButton.setText(batchDeleteMode ? "完成" : "批量");
+        }
     }
 
-// 方法作用：处理 exitBatchDeleteMode 对应的输入并返回或更新相关结果（exitBatchDeleteMode）。
     private void exitBatchDeleteMode() {
         if (!batchDeleteMode) {
             return;
         }
         clearBatchDeleteState();
-        gridAdapter.setSelectionMode(false, Collections.emptySet());
-        updateBatchDeleteBar();
         renderGrid();
     }
 
-// 方法作用：删除目标数据并清理相关引用或临时文件（clearBatchDeleteState）。
     private void clearBatchDeleteState() {
         batchDeleteMode = false;
         batchDeletePackId = null;
@@ -654,10 +779,9 @@ public class MainActivity extends AppCompatActivity {
         updateBatchDeleteBar();
     }
 
-// 方法作用：处理 confirmBatchDeleteItems 对应的输入并返回或更新相关结果（confirmBatchDeleteItems）。
     private void confirmBatchDeleteItems() {
         if (selectedItemIds.isEmpty() || batchDeletePackId == null) {
-            toast("请至少选择一个表情包");
+            UiSupport.toast(this, "请至少选择一个表情包");
             return;
         }
         String packId = batchDeletePackId;
@@ -672,25 +796,23 @@ public class MainActivity extends AppCompatActivity {
                         exitBatchDeleteMode();
                         reloadCatalog(selectedGalleryId, packId);
                     } catch (Exception exception) {
-                        operationFailed("批量删除失败", exception);
+                        operationFailed(UiSupport.TAG_CATALOG, "deleteItems", "批量删除失败", exception);
                     }
                 })
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showRenamePackDialog）。
     private void showRenamePackDialog(EmojiCatalog.Pack pack) {
         showTextDialog("重命名表情包", "表情包名称", pack.getName(), value -> {
             try {
                 EmojiFileStore.renamePack(this, pack.getId(), value);
                 reloadCatalog(selectedGalleryId, pack.getId());
             } catch (Exception exception) {
-                operationFailed("重命名失败", exception);
+                operationFailed(UiSupport.TAG_CATALOG, "renamePack", "重命名失败", exception);
             }
         });
     }
 
-// 方法作用：处理 confirmDeletePack 对应的输入并返回或更新相关结果（confirmDeletePack）。
     private void confirmDeletePack(EmojiCatalog.Pack pack) {
         new AlertDialog.Builder(this)
                 .setTitle("删除该类")
@@ -701,41 +823,13 @@ public class MainActivity extends AppCompatActivity {
                         EmojiFileStore.deletePack(this, pack.getId());
                         reloadCatalog(selectedGalleryId, null);
                     } catch (Exception exception) {
-                        operationFailed("删除类失败", exception);
+                        operationFailed(UiSupport.TAG_CATALOG, "deletePack", "删除类失败", exception);
                     }
                 })
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showItemActions）。
-    private void showItemActions(EmojiCatalog.Item item) {
-        new AlertDialog.Builder(this)
-                .setTitle(item.getName())
-                .setItems(new String[]{
-                                item.getNote().isEmpty() ? "增加备注" : "修改备注",
-                                "移除",
-                                "查看"},
-                        (dialog, which) -> {
-                            if (which == 0) {
-                                showTextDialog("增加备注", "备注可留空", item.getNote(), value -> {
-                                    try {
-                                        EmojiFileStore.updateItemNote(this, item.getId(), value);
-                                        reloadCatalog(selectedGalleryId, selectedPackId);
-                                    } catch (Exception exception) {
-                                        operationFailed("保存失败", exception);
-                                    }
-                                });
-                            } else if (which == 1) {
-                                confirmDeleteItem(item);
-                            } else {
-                                showItemDetails(item);
-                            }
-                        })
-                .show();
-    }
-
-// 方法作用：显示或打开对应的交互界面（showItemDetails）。
-    private void showItemDetails(EmojiCatalog.Item item) {
+    private void showItemPreviewDialog(EmojiCatalog.Item item) {
         try {
             LocalEmojiCatalogRepository.StoredEmoji stored = EmojiFileStore.getStoredEmoji(
                     this, item.getId());
@@ -746,44 +840,89 @@ public class MainActivity extends AppCompatActivity {
             ZoomableImageView preview = new ZoomableImageView(this);
             preview.setImageBitmap(bitmap);
             preview.setContentDescription(item.getName() + "详情");
-            preview.setBackgroundColor(0xff111111);
 
             FrameLayout previewFrame = new FrameLayout(this);
+            previewFrame.setBackground(UiSupport.roundedRect(
+                    0xff111827, UiSupport.dividerColor(this), Math.max(1, dp(1)), dp(12)));
             previewFrame.setPadding(dp(4), dp(4), dp(4), dp(4));
             previewFrame.addView(preview, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            LinearLayout controls = new LinearLayout(this);
-            controls.setGravity(Gravity.CENTER);
-            Button zoomOut = compactButton("-", "缩小图片", view -> preview.zoomBy(0.8f));
-            Button reset = compactButton("重置", "恢复图片适合窗口大小", view -> preview.resetZoom());
-            Button zoomIn = compactButton("+", "放大图片", view -> preview.zoomBy(1.25f));
-            controls.addView(zoomOut, new LinearLayout.LayoutParams(dp(64), dp(48)));
-            controls.addView(reset, new LinearLayout.LayoutParams(dp(84), dp(48)));
-            controls.addView(zoomIn, new LinearLayout.LayoutParams(dp(64), dp(48)));
+            LinearLayout zoomBar = new LinearLayout(this);
+            zoomBar.setGravity(Gravity.CENTER);
+            zoomBar.setPadding(dp(6), dp(4), dp(6), dp(4));
+            Button zoomOut = headerChip("－", "缩小图片", view -> preview.zoomBy(0.8f));
+            Button reset = headerChip("重置", "恢复图片适合窗口大小", view -> preview.resetZoom());
+            Button zoomIn = headerChip("＋", "放大图片", view -> preview.zoomBy(1.25f));
+            LinearLayout.LayoutParams zoomBtn = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            zoomBtn.rightMargin = dp(6);
+            zoomBar.addView(zoomOut, new LinearLayout.LayoutParams(zoomBtn));
+            zoomBar.addView(reset, new LinearLayout.LayoutParams(zoomBtn));
+            zoomBar.addView(zoomIn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
+
+            LinearLayout noteRow = new LinearLayout(this);
+            noteRow.setOrientation(LinearLayout.HORIZONTAL);
+            noteRow.setGravity(Gravity.CENTER_VERTICAL);
+            noteRow.setPadding(dp(12), dp(8), dp(10), dp(8));
+            noteRow.setBackground(UiSupport.roundedRect(
+                    UiSupport.railColor(this), Color.TRANSPARENT, 0, dp(10)));
+            TextView noteView = UiSupport.makeLabel(
+                    this,
+                    item.getNote().isEmpty() ? "暂无备注" : "备注：" + item.getNote(),
+                    13,
+                    item.getNote().isEmpty()
+                            ? UiSupport.secondaryTextColor(this) : UiSupport.primaryTextColor(this),
+                    Gravity.START | Gravity.CENTER_VERTICAL);
+            noteRow.addView(noteView, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
             LinearLayout panel = new LinearLayout(this);
             panel.setOrientation(LinearLayout.VERTICAL);
-            TextView noteView = compactLabel(item.getNote().isEmpty() ? "无备注" : item.getNote());
-            noteView.setTextColor(secondaryTextColor());
-            noteView.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            panel.setPadding(dp(16), dp(8), dp(16), dp(4));
             panel.addView(previewFrame, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(360)));
-            panel.addView(controls, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
-            panel.addView(noteView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
-            new AlertDialog.Builder(this)
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(290)));
+            LinearLayout.LayoutParams zoomParams = UiSupport.matchWrap();
+            zoomParams.topMargin = dp(8);
+            panel.addView(zoomBar, zoomParams);
+            LinearLayout.LayoutParams noteParams = UiSupport.matchWrap();
+            noteParams.topMargin = dp(6);
+            panel.addView(noteRow, noteParams);
+
+            AlertDialog dialog = new AlertDialog.Builder(this)
                     .setTitle(item.getName())
                     .setView(panel)
+                    .setNeutralButton("移除", (d, which) -> confirmDeleteItem(item))
+                    .setNegativeButton(item.getNote().isEmpty() ? "添加备注" : "修改备注",
+                            (d, which) -> showEditNoteDialog(item))
                     .setPositiveButton("关闭", null)
-                    .show();
+                    .create();
+            Button editNoteBtn = headerChip(item.getNote().isEmpty() ? "添加" : "编辑", "编辑备注",
+                    view -> {
+                        dialog.dismiss();
+                        showEditNoteDialog(item);
+                    });
+            noteRow.addView(editNoteBtn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+            dialog.show();
         } catch (Exception exception) {
-            operationFailed("查看失败", exception);
+            operationFailed(UiSupport.TAG_CATALOG, "showItemPreviewDialog", "查看失败", exception);
         }
     }
 
-// 方法作用：解码输入内容并生成可用对象（decodeDetailBitmap）。
+    private void showEditNoteDialog(EmojiCatalog.Item item) {
+        showTextDialog(item.getNote().isEmpty() ? "增加备注" : "修改备注",
+                "备注可留空", item.getNote(), value -> {
+                    try {
+                        EmojiFileStore.updateItemNote(this, item.getId(), value);
+                        reloadCatalog(selectedGalleryId, selectedPackId);
+                    } catch (Exception exception) {
+                        operationFailed(UiSupport.TAG_CATALOG, "updateItemNote", "保存失败", exception);
+                    }
+                });
+    }
+
     private static Bitmap decodeDetailBitmap(File file) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -802,7 +941,6 @@ public class MainActivity extends AppCompatActivity {
         return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
     }
 
-// 方法作用：处理 confirmDeleteItem 对应的输入并返回或更新相关结果（confirmDeleteItem）。
     private void confirmDeleteItem(EmojiCatalog.Item item) {
         new AlertDialog.Builder(this)
                 .setTitle("移除表情")
@@ -813,16 +951,15 @@ public class MainActivity extends AppCompatActivity {
                         EmojiFileStore.deleteItem(this, item.getId());
                         reloadCatalog(selectedGalleryId, selectedPackId);
                     } catch (Exception exception) {
-                        operationFailed("移除失败", exception);
+                        operationFailed(UiSupport.TAG_CATALOG, "deleteItem", "移除失败", exception);
                     }
                 })
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（openImagePicker）。
     private void openImagePicker() {
         if (selectedPack() == null) {
-            toast("请先添加并选择一个表情包");
+            UiSupport.toast(this, "请先添加并选择一个表情包");
             return;
         }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -832,7 +969,6 @@ public class MainActivity extends AppCompatActivity {
         startActivityForResult(intent, REQUEST_PICK_IMAGES);
     }
 
-// 方法作用：显示或打开对应的交互界面（openKeyboardBackgroundPicker）。
     private void openKeyboardBackgroundPicker() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -840,7 +976,6 @@ public class MainActivity extends AppCompatActivity {
         startActivityForResult(intent, REQUEST_PICK_KEYBOARD_BACKGROUND);
     }
 
-// 方法作用：校验并持久化用户提供的数据（saveKeyboardBackground）。
     private void saveKeyboardBackground(Uri source) {
         setImportBusy(true, "正在保存键盘背景…");
         importExecutor.execute(() -> {
@@ -851,7 +986,7 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     setImportBusy(false, null);
-                    toast("键盘背景已更新，重新打开输入法后生效");
+                    UiSupport.toast(this, "键盘背景已更新，重新打开输入法后生效");
                 });
             } catch (Exception exception) {
                 runOnUiThread(() -> {
@@ -859,26 +994,24 @@ public class MainActivity extends AppCompatActivity {
                         return;
                     }
                     setImportBusy(false, null);
-                    operationFailed("保存键盘背景失败", exception);
+                    operationFailed(UiSupport.TAG_IME, "saveKeyboardBackground", "保存键盘背景失败", exception);
                 });
             }
         });
     }
 
-// 方法作用：删除目标数据并清理相关引用或临时文件（clearKeyboardBackground）。
     private void clearKeyboardBackground() {
         try {
             boolean removed = KeyboardBackgroundStore.clear(this);
-            toast(removed ? "已恢复默认键盘背景" : "当前已经是默认键盘背景");
+            UiSupport.toast(this, removed ? "已恢复默认键盘背景" : "当前已经是默认键盘背景");
         } catch (Exception exception) {
-            operationFailed("恢复默认背景失败", exception);
+            operationFailed(UiSupport.TAG_IME, "clearKeyboardBackground", "恢复默认背景失败", exception);
         }
     }
 
-// 方法作用：处理 requestDirectoryImport 对应的输入并返回或更新相关结果（requestDirectoryImport）。
     private void requestDirectoryImport() {
         if (selectedPack() == null) {
-            toast("请先添加并选择一个表情包");
+            UiSupport.toast(this, "请先添加并选择一个表情包");
             return;
         }
         if (needsLegacyReadPermission()) {
@@ -891,7 +1024,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-// 方法作用：处理 requestSharedImageAccess 对应的输入并返回或更新相关结果（requestSharedImageAccess）。
     private void requestSharedImageAccess() {
         if (needsLegacyReadPermission()) {
             openDirectoryAfterPermission = false;
@@ -899,11 +1031,10 @@ public class MainActivity extends AppCompatActivity {
                     new String[]{Manifest.permission.READ_EXTERNAL_STORAGE},
                     REQUEST_READ_IMAGES);
         } else {
-            toast("当前系统使用文件选择器逐项授权；受保护目录无法通过普通权限开放");
+            UiSupport.toast(this, "当前系统使用文件选择器逐项授权；受保护目录无法通过普通权限开放");
         }
     }
 
-// 方法作用：处理 needsLegacyReadPermission 对应的输入并返回或更新相关结果（needsLegacyReadPermission）。
     private boolean needsLegacyReadPermission() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 && Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2
@@ -911,7 +1042,6 @@ public class MainActivity extends AppCompatActivity {
                 != PackageManager.PERMISSION_GRANTED;
     }
 
-// 方法作用：显示或打开对应的交互界面（openDirectoryPicker）。
     private void openDirectoryPicker() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -924,7 +1054,6 @@ public class MainActivity extends AppCompatActivity {
         startActivityForResult(intent, REQUEST_PICK_DIRECTORY);
     }
 
-// 方法作用：处理 onRequestPermissionsResult 对应的输入并返回或更新相关结果（onRequestPermissionsResult）。
     @Override
     public void onRequestPermissionsResult(
             int requestCode,
@@ -936,7 +1065,7 @@ public class MainActivity extends AppCompatActivity {
         }
         boolean granted = grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-        toast(granted
+        UiSupport.toast(this, granted
                 ? "共享图片读取权限已获得"
                 : "权限未获得，仍可通过系统选择器授权可见目录");
         if (openDirectoryAfterPermission) {
@@ -945,7 +1074,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-// 方法作用：处理外部选择器返回的结果并分派后续操作（onActivityResult）。
     @Override
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -967,14 +1095,13 @@ public class MainActivity extends AppCompatActivity {
                     getContentResolver().takePersistableUriPermission(
                             treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 } catch (SecurityException ignored) {
-                    // The temporary result grant is enough for the immediate private copy.
+                    // 临时授权已足够完成本次目录复制。
                 }
             }
             runDirectoryImport(treeUri, selectedPackId);
         }
     }
 
-// 方法作用：执行该操作的业务流程并处理结果（runDirectoryImport）。
     private void runDirectoryImport(Uri treeUri, String packId) {
         setImportBusy(true, "正在读取授权目录…");
         importExecutor.execute(() -> {
@@ -988,25 +1115,22 @@ public class MainActivity extends AppCompatActivity {
                         EmojiFileStore.importImages(this, sources, packId),
                         packId);
             } catch (Exception exception) {
-                showImportMessage("导入失败：" + readableMessage(exception));
+                showImportMessage("导入失败：" + UiSupport.readableMessage(exception));
             }
         });
     }
 
-// 方法作用：执行该操作的业务流程并处理结果（runImport）。
     private void runImport(List<Uri> sources, String packId) {
         setImportBusy(true, "正在校验并导入图片…");
-        // 导入和图片解码放到单线程执行器，避免阻塞 Android 主线程导致界面无响应。
         importExecutor.execute(() -> {
             try {
                 showImportResult(EmojiFileStore.importImages(this, sources, packId), packId);
             } catch (Exception exception) {
-                showImportMessage("导入失败：" + readableMessage(exception));
+                showImportMessage("导入失败：" + UiSupport.readableMessage(exception));
             }
         });
     }
 
-// 方法作用：显示或打开对应的交互界面（showImportResult）。
     private void showImportResult(EmojiFileStore.BatchImportResult result, String packId) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) {
@@ -1032,22 +1156,17 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             setImportBusy(false, null);
-            toast(message);
+            UiSupport.toast(this, message);
         });
     }
 
-// 方法作用：更新对象状态或注册回调（setImportBusy）。
     private void setImportBusy(boolean busy, String message) {
         importBusy = busy;
         for (Button button : busyControls) {
             button.setEnabled(!busy);
         }
-        for (Button button : galleryControls) {
-            button.setEnabled(!busy);
-        }
-        for (Button button : packControls) {
-            button.setEnabled(!busy);
-        }
+        UiSupport.setChildrenEnabled(galleryStrip, !busy);
+        UiSupport.setChildrenEnabled(packStrip, !busy);
         emojiGrid.setEnabled(!busy);
         if (message != null) {
             status.setText(message);
@@ -1056,7 +1175,6 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-// 方法作用：显示或打开对应的交互界面（showSettings）。
     private void showSettings() {
         new AlertDialog.Builder(this)
                 .setTitle("设置与导入")
@@ -1095,34 +1213,32 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showReceiveDiagnostics）。
     private void showReceiveDiagnostics() {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(18), 0, dp(18), dp(12));
+        panel.setPadding(dp(18), dp(8), dp(18), dp(12));
         TextView result = new TextView(this);
         result.setText("等待输入法提交图片");
+        result.setPadding(0, dp(6), 0, dp(6));
         RichContentEditText input = new RichContentEditText(this);
         input.setHint("点击此处并切换到本地表情输入法");
         input.setMinLines(3);
         ImageView received = new ImageView(this);
         received.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         input.setListener(new RichContentEditText.Listener() {
-// 方法作用：处理 onImageReceived 对应的输入并返回或更新相关结果（onImageReceived）。
             @Override
             public void onImageReceived(Bitmap bitmap, String mimeType) {
                 received.setImageBitmap(bitmap);
                 result.setText(getString(R.string.local_receive_success, mimeType));
             }
 
-// 方法作用：处理 onImageRejected 对应的输入并返回或更新相关结果（onImageRejected）。
             @Override
             public void onImageRejected(String reason) {
                 result.setText(getString(R.string.local_receive_failure, reason));
             }
         });
-        panel.addView(input, matchWrap());
-        panel.addView(result, matchWrap());
+        panel.addView(input, UiSupport.matchWrap());
+        panel.addView(result, UiSupport.matchWrap());
         panel.addView(received, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(160)));
         new AlertDialog.Builder(this)
@@ -1132,7 +1248,6 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：显示或打开对应的交互界面（showTextDialog）。
     private void showTextDialog(
             String title,
             String hint,
@@ -1148,40 +1263,44 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：处理 dialogInput 对应的输入并返回或更新相关结果（dialogInput）。
     private EditText dialogInput(String hint, String initial, boolean multiline) {
         EditText input = new EditText(this);
         input.setHint(hint);
         input.setText(initial);
+        input.setTextSize(14);
+        input.setTextColor(UiSupport.primaryTextColor(this));
+        input.setHintTextColor(UiSupport.secondaryTextColor(this));
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        input.setBackground(UiSupport.roundedRect(
+                UiSupport.railColor(this), UiSupport.dividerColor(this),
+                Math.max(1, dp(1)), dp(10)));
         input.setSelection(input.length());
         if (multiline) {
-            input.setMinLines(4);
+            input.setMinLines(3);
             input.setGravity(Gravity.TOP | Gravity.START);
             input.setInputType(InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        } else {
+            input.setSingleLine(true);
         }
         return input;
     }
 
-// 方法作用：创建匹配父容器尺寸的布局参数（wrapDialogInput）。
     private View wrapDialogInput(EditText input) {
         LinearLayout holder = new LinearLayout(this);
-        holder.setPadding(dp(20), 0, dp(20), 0);
-        holder.addView(input, matchWrap());
+        holder.setPadding(dp(20), dp(12), dp(20), dp(4));
+        holder.addView(input, UiSupport.matchWrap());
         return holder;
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectedGallery）。
     private EmojiCatalog.Gallery selectedGallery() {
         return findGallery(selectedGalleryId);
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectedPack）。
     private EmojiCatalog.Pack selectedPack() {
         return catalog == null ? null : catalog.getPack(selectedPackId);
     }
 
-// 方法作用：根据输入条件查询并返回匹配结果（findGallery）。
     private EmojiCatalog.Gallery findGallery(String galleryId) {
         if (catalog != null && galleryId != null) {
             for (EmojiCatalog.Gallery gallery : catalog.getGalleries()) {
@@ -1193,12 +1312,6 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
-// 方法作用：处理 containsGallery 对应的输入并返回或更新相关结果（containsGallery）。
-    private boolean containsGallery(String galleryId) {
-        return findGallery(galleryId) != null;
-    }
-
-// 方法作用：根据输入条件查询并返回匹配结果（findPack）。
     private static EmojiCatalog.Pack findPack(List<EmojiCatalog.Pack> packs, String packId) {
         if (packId != null) {
             for (EmojiCatalog.Pack pack : packs) {
@@ -1210,13 +1323,11 @@ public class MainActivity extends AppCompatActivity {
         return null;
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectedGalleryName）。
     private String selectedGalleryName() {
         EmojiCatalog.Gallery gallery = selectedGallery();
         return gallery == null ? "无图库" : gallery.getName();
     }
 
-// 方法作用：处理 nonEmptyLines 对应的输入并返回或更新相关结果（nonEmptyLines）。
     private static List<String> nonEmptyLines(String text) {
         List<String> result = new ArrayList<>();
         for (String line : text.split("\\r?\\n")) {
@@ -1227,7 +1338,6 @@ public class MainActivity extends AppCompatActivity {
         return result;
     }
 
-// 方法作用：处理 extractUris 对应的输入并返回或更新相关结果（extractUris）。
     private static List<Uri> extractUris(Intent data) {
         List<Uri> sources = new ArrayList<>();
         ClipData clipData = data.getClipData();
@@ -1244,114 +1354,16 @@ public class MainActivity extends AppCompatActivity {
         return sources;
     }
 
-// 方法作用：根据选择状态更新控件的颜色和样式（styleSelection）。
-    private void styleSelection(Button button, boolean selected) {
-        button.setBackgroundColor(selected ? selectedColor() : railColor());
-        button.setTextColor(selected ? selectedTextColor() : primaryTextColor());
+    private void operationFailed(String tag, String operation, String prefix, Exception exception) {
+        UiSupport.logFailure(Log.WARN, tag, operation, exception, null);
+        UiSupport.toast(this, prefix + "：" + UiSupport.readableMessage(exception));
     }
 
-// 方法作用：处理 compactButton 对应的输入并返回或更新相关结果（compactButton）。
-    private Button compactButton(String text, String description, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setContentDescription(description);
-        button.setAllCaps(false);
-        button.setPadding(dp(4), 0, dp(4), 0);
-        button.setMinWidth(0);
-        button.setMinHeight(0);
-        button.setOnClickListener(listener);
-        return button;
-    }
-
-// 方法作用：处理 compactLabel 对应的输入并返回或更新相关结果（compactLabel）。
-    private TextView compactLabel(String text) {
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextColor(primaryTextColor());
-        label.setGravity(Gravity.CENTER);
-        label.setTextSize(12);
-        return label;
-    }
-
-// 方法作用：处理 surfaceColor 对应的输入并返回或更新相关结果（surfaceColor）。
-    private int surfaceColor() {
-        return isNightMode() ? 0xff121212 : 0xfffafafa;
-    }
-
-// 方法作用：处理 railColor 对应的输入并返回或更新相关结果（railColor）。
-    private int railColor() {
-        return isNightMode() ? 0xff242424 : 0xfff0f1f3;
-    }
-
-// 方法作用：根据候选条件选择并返回目标项（selectedColor）。
-    private int selectedColor() {
-        return isNightMode() ? 0xff35506f : 0xffdbeafe;
-    }
-
-// 方法作用：根据候选条件选择并返回目标项（selectedTextColor）。
-    private int selectedTextColor() {
-        return isNightMode() ? 0xffffffff : 0xff12345b;
-    }
-
-// 方法作用：处理 primaryTextColor 对应的输入并返回或更新相关结果（primaryTextColor）。
-    private int primaryTextColor() {
-        return isNightMode() ? 0xfff2f2f2 : 0xff202124;
-    }
-
-// 方法作用：处理 secondaryTextColor 对应的输入并返回或更新相关结果（secondaryTextColor）。
-    private int secondaryTextColor() {
-        return isNightMode() ? 0xffb7b7b7 : 0xff686b70;
-    }
-
-// 方法作用：判断当前对象是否满足指定条件（isNightMode）。
-    private boolean isNightMode() {
-        int mask = getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return mask == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-    }
-
-// 方法作用：在相关数据表示之间进行转换（toast）。
-    private void toast(String message) {
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-    }
-
-// 方法作用：处理 operationFailed 对应的输入并返回或更新相关结果（operationFailed）。
-    private void operationFailed(String prefix, Exception exception) {
-        toast(prefix + "：" + readableMessage(exception));
-    }
-
-// 方法作用：从输入源读取并转换数据（readableMessage）。
-    private static String readableMessage(Exception exception) {
-        String message = exception.getMessage();
-        return message == null || message.trim().isEmpty() ? "未知错误" : message.trim();
-    }
-
-// 方法作用：创建匹配父容器尺寸的布局参数（matchWrap）。
-    private LinearLayout.LayoutParams matchWrap() {
-        return new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    }
-
-// 方法作用：创建匹配父容器尺寸的布局参数（wrapMatch）。
-    private LinearLayout.LayoutParams wrapMatch() {
-        return new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
-    }
-
-// 方法作用：创建匹配父容器尺寸的布局参数（matchMatch）。
-    private FrameLayout.LayoutParams matchMatch() {
-        return new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-    }
-
-// 方法作用：处理 dp 对应的输入并返回或更新相关结果（dp）。
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return UiSupport.dp(this, value);
     }
 
-// 类作用：定义 TextConsumer，承载所在模块的主要职责。
     private interface TextConsumer {
-// 方法作用：处理 accept 对应的输入并返回或更新相关结果（accept）。
         void accept(String value);
     }
 }

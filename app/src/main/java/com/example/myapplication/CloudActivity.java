@@ -1,16 +1,19 @@
 package com.example.myapplication;
 
+import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.text.TextUtils;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
@@ -24,113 +27,227 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** 云端管理页面，负责维护当前机器码对应的远程图片。 */
-// 类作用：定义 CloudActivity，承载所在模块的主要职责。
+/** 云端管理页面：顶部同步概览卡片、双列同步操作与云端图片卡片列表。 */
 public final class CloudActivity extends AppCompatActivity {
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final List<CheckBox> imageChecks = new ArrayList<>();
-    private final List<Button> actionButtons = new ArrayList<>();
     private List<ImageHostingClient.RemoteImage> remoteImages = Collections.emptyList();
+    private LinearLayout actionsRow;
     private LinearLayout imageList;
     private TextView machineCodeView;
     private TextView addressView;
     private TextView packView;
+    private TextView listHeaderView;
     private TextView statusView;
+    private Button selectAllButton;
     private Button deleteButton;
 
-// 方法作用：按生命周期创建并初始化界面或服务状态（onCreate）。
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        setTitle("云端");
         setContentView(buildLayout());
         loadRemoteImages();
     }
 
-// 方法作用：按生命周期释放线程、监听器和其他资源（onDestroy）。
     @Override
     protected void onDestroy() {
         executor.shutdownNow();
         super.onDestroy();
     }
 
-// 方法作用：构建并更新用户界面内容（buildLayout）。
     private View buildLayout() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setBackgroundColor(UiSupport.surfaceColor(this));
+
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setBackgroundColor(UiSupport.toolbarColor(this));
+        topBar.setPadding(dp(10), dp(8), dp(12), dp(8));
+
+        Button backBtn = UiSupport.makeButton(this, "← 返回", "返回图库", view -> finish());
+        backBtn.setTextSize(13);
+        backBtn.setTextColor(UiSupport.primaryTextColor(this));
+        backBtn.setBackground(UiSupport.roundedRipple(
+                this, UiSupport.subtleFillColor(this), Color.TRANSPARENT, 0, dp(16)));
+        topBar.addView(backBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+
+        TextView title = UiSupport.makeLabel(
+                this, "云端同步", 17, UiSupport.primaryTextColor(this), Gravity.CENTER);
+        title.setTypeface(null, Typeface.BOLD);
+        topBar.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button configBtn = UiSupport.makeButton(this, "修改地址", "修改云端地址",
+                view -> showAddressDialog());
+        configBtn.setTextSize(12);
+        configBtn.setTextColor(UiSupport.selectedTextColor(this));
+        configBtn.setBackground(UiSupport.roundedRipple(
+                this, UiSupport.selectedColor(this), Color.TRANSPARENT, 0, dp(16)));
+        topBar.addView(configBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
+        page.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
+
+        page.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(12), dp(16), dp(12));
-        root.setBackgroundColor(surfaceColor());
+        root.setPadding(dp(16), dp(14), dp(16), dp(12));
+        page.addView(root, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        TextView title = label("云端表情管理", 22);
-        title.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        root.addView(title, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        // 渐变概览卡。
+        LinearLayout heroCard = new LinearLayout(this);
+        heroCard.setOrientation(LinearLayout.VERTICAL);
+        heroCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        heroCard.setElevation(dp(3));
+        heroCard.setBackground(UiSupport.gradientRect(
+                UiSupport.accentColor(this), UiSupport.accentEndColor(this), dp(14)));
 
-        machineCodeView = label("", 12);
-        machineCodeView.setTextColor(secondaryTextColor());
-        root.addView(machineCodeView, matchWrap());
-        addressView = label("", 12);
-        addressView.setTextColor(secondaryTextColor());
+        packView = UiSupport.makeLabel(
+                this, "", 16, Color.WHITE, Gravity.START | Gravity.CENTER_VERTICAL);
+        packView.setTypeface(null, Typeface.BOLD);
+        heroCard.addView(packView, UiSupport.matchWrap());
+
+        machineCodeView = UiSupport.makeLabel(
+                this, "", 12, 0xe6ffffff, Gravity.START | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams infoParams = UiSupport.matchWrap();
+        infoParams.topMargin = dp(6);
+        heroCard.addView(machineCodeView, infoParams);
+
+        addressView = UiSupport.makeLabel(
+                this, "", 12, 0xd9ffffff, Gravity.START | Gravity.CENTER_VERTICAL);
         addressView.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         addressView.setSingleLine(true);
-        root.addView(addressView, matchWrap());
-        packView = label("", 13);
-        packView.setTextColor(primaryTextColor());
-        root.addView(packView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)));
+        heroCard.addView(addressView, infoParams);
+        root.addView(heroCard, UiSupport.matchWrap());
 
-        LinearLayout actions = new LinearLayout(this);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-        Button upload = button("上传当前包", view -> uploadCurrentPack());
-        Button sync = button("同步云端", view -> syncToCurrentPack());
-        Button configure = button("修改地址", view -> showAddressDialog());
-        actionButtons.add(upload);
-        actionButtons.add(sync);
-        actionButtons.add(configure);
-        actions.addView(upload, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        actions.addView(sync, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        actions.addView(configure, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        root.addView(actions, matchWrap());
+        actionsRow = new LinearLayout(this);
+        actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams actionsParams = UiSupport.matchWrap();
+        actionsParams.topMargin = dp(12);
+        actionsParams.bottomMargin = dp(12);
+
+        Button upload = actionButton("↑ 上传当前包", true, view -> uploadCurrentPack());
+        Button sync = actionButton("↓ 同步到本地", false, view -> syncToCurrentPack());
+        LinearLayout.LayoutParams leftBtn = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        leftBtn.rightMargin = dp(10);
+        actionsRow.addView(upload, leftBtn);
+        actionsRow.addView(sync, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        root.addView(actionsRow, actionsParams);
+
+        LinearLayout listHeader = new LinearLayout(this);
+        listHeader.setGravity(Gravity.CENTER_VERTICAL);
+        listHeader.setPadding(dp(2), 0, dp(2), dp(8));
+        listHeaderView = UiSupport.makeLabel(
+                this, "云端图片", 13, UiSupport.secondaryTextColor(this),
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        listHeaderView.setTypeface(null, Typeface.BOLD);
+        listHeader.addView(listHeaderView, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        selectAllButton = UiSupport.makeButton(this, "全选", "全选或取消全选云端图片",
+                view -> toggleSelectAllRemote());
+        selectAllButton.setTextSize(12);
+        selectAllButton.setTextColor(UiSupport.primaryTextColor(this));
+        selectAllButton.setBackground(UiSupport.roundedRipple(
+                this, UiSupport.subtleFillColor(this), Color.TRANSPARENT, 0, dp(14)));
+        listHeader.addView(selectAllButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)));
+        root.addView(listHeader, UiSupport.matchWrap());
 
         imageList = new LinearLayout(this);
         imageList.setOrientation(LinearLayout.VERTICAL);
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(imageList, matchWrap());
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(imageList, UiSupport.matchWrap());
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        deleteButton = button("删除已选云端图片", view -> confirmDeleteSelected());
-        root.addView(deleteButton, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
-        statusView = label("正在读取云端…", 12);
-        statusView.setTextColor(secondaryTextColor());
+        deleteButton = UiSupport.makeButton(
+                this, "删除已选云端图片", "批量删除已选云端图片", view -> confirmDeleteSelected());
+        deleteButton.setTextSize(14);
+        deleteButton.setTypeface(null, Typeface.BOLD);
+        deleteButton.setTextColor(UiSupport.dangerTextColor(this));
+        deleteButton.setBackground(UiSupport.roundedRipple(
+                this, UiSupport.dangerSurfaceColor(this), Color.TRANSPARENT, 0, dp(12)));
+        LinearLayout.LayoutParams deleteParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
+        deleteParams.topMargin = dp(8);
+        root.addView(deleteButton, deleteParams);
+
+        statusView = UiSupport.makeLabel(
+                this, "正在读取云端…", 12, UiSupport.secondaryTextColor(this),
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(TextUtils.TruncateAt.END);
         root.addView(statusView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(38)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(30)));
+
         updateHeader();
-        return root;
+        return page;
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（updateHeader）。
-    private void updateHeader() {
-        machineCodeView.setText("机器码：" + ImageHostingClient.getMachineCode(this));
-        addressView.setText("云端地址：" + ImageHostingClient.getConfiguredBaseUrl(this));
-        EmojiCatalog catalog;
-        try {
-            catalog = EmojiFileStore.getCatalog(this);
-            EmojiSelectionStore.Selection selection = EmojiSelectionStore.resolve(this, catalog);
-            EmojiCatalog.Pack pack = selection.getPack();
-            packView.setText(pack == null
-                    ? "当前表情包：未选择"
-                    : "当前表情包：" + pack.getName() + "（" + pack.getItems().size() + " 张）");
-        } catch (Exception exception) {
-            packView.setText("当前表情包：读取失败");
+    private Button actionButton(String text, boolean primary, View.OnClickListener listener) {
+        Button button = UiSupport.makeButton(this, text, text, listener);
+        button.setTextSize(14);
+        button.setSingleLine(true);
+        button.setTypeface(null, Typeface.BOLD);
+        button.setElevation(dp(1));
+        if (primary) {
+            button.setTextColor(Color.WHITE);
+            button.setBackground(UiSupport.gradientRipple(
+                    this, UiSupport.accentColor(this), UiSupport.accentEndColor(this), dp(12)));
+        } else {
+            button.setTextColor(UiSupport.selectedTextColor(this));
+            button.setBackground(UiSupport.roundedRipple(
+                    this, UiSupport.cardColor(this), UiSupport.selectedBorderColor(this),
+                    Math.max(1, dp(1)), dp(12)));
+        }
+        return button;
+    }
+
+    private void toggleSelectAllRemote() {
+        if (imageChecks.isEmpty()) {
+            return;
+        }
+        boolean allChecked = true;
+        for (CheckBox box : imageChecks) {
+            if (!box.isChecked()) {
+                allChecked = false;
+                break;
+            }
+        }
+        boolean target = !allChecked;
+        for (CheckBox box : imageChecks) {
+            box.setChecked(target);
         }
     }
 
-// 方法作用：从文件、网络或内存加载数据（loadRemoteImages）。
+    private void updateHeader() {
+        machineCodeView.setText("机器码：" + ImageHostingClient.getMachineCode(this));
+        addressView.setText("服务地址：" + ImageHostingClient.getConfiguredBaseUrl(this));
+        try {
+            EmojiCatalog catalog = EmojiFileStore.getCatalog(this);
+            EmojiSelectionStore.Selection selection = EmojiSelectionStore.resolve(this, catalog);
+            EmojiCatalog.Pack pack = selection.getPack();
+            packView.setText(pack == null
+                    ? "当前同步包：未选择"
+                    : "当前同步包：" + pack.getName() + "（" + pack.getItems().size() + " 张）");
+        } catch (Exception exception) {
+            UiSupport.logFailure(Log.WARN, UiSupport.TAG_CATALOG, "updateCloudHeader", exception, null);
+            packView.setText("当前同步包：读取失败");
+        }
+    }
+
     private void loadRemoteImages() {
         if (ImageHostingClient.getConfiguredBaseUrl(this).trim().isEmpty()) {
             setBusy(false, "请先配置云端地址");
@@ -149,41 +266,52 @@ public final class CloudActivity extends AppCompatActivity {
                     setBusy(false, "云端共有 " + images.size() + " 张图片");
                 });
             } catch (Exception exception) {
-                runOnUiThread(() -> setFailure(exception));
+                runOnUiThread(() -> setFailure("listRemoteImages", exception));
             }
         });
     }
 
-// 方法作用：构建并更新用户界面内容（renderImages）。
     private void renderImages() {
         imageList.removeAllViews();
         imageChecks.clear();
+        listHeaderView.setText("云端图片（" + remoteImages.size() + "）");
+        selectAllButton.setVisibility(remoteImages.isEmpty() ? View.GONE : View.VISIBLE);
         if (remoteImages.isEmpty()) {
-            imageList.addView(label("当前机器码没有云端图片", 14), matchWrap());
+            TextView empty = UiSupport.makeLabel(
+                    this, "当前机器码没有云端图片", 14,
+                    UiSupport.secondaryTextColor(this), Gravity.CENTER);
+            empty.setPadding(dp(12), dp(32), dp(12), dp(32));
+            imageList.addView(empty, UiSupport.matchWrap());
             return;
         }
+        int radius = dp(12);
+        int border = Math.max(1, dp(1));
         for (ImageHostingClient.RemoteImage image : remoteImages) {
             CheckBox check = new CheckBox(this);
-            check.setText(image.getFileName() + "  " + formatBytes(image.getSize()));
+            check.setText(image.getFileName() + "  ·  " + formatBytes(image.getSize()));
+            check.setTextSize(13);
+            check.setTextColor(UiSupport.primaryTextColor(this));
             check.setContentDescription("选择云端图片 " + image.getFileName());
-            check.setPadding(dp(4), 0, dp(4), 0);
+            check.setPadding(dp(10), dp(4), dp(12), dp(4));
+            check.setBackground(UiSupport.roundedRect(
+                    UiSupport.cardColor(this), UiSupport.dividerColor(this), border, radius));
             imageChecks.add(check);
-            imageList.addView(check, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+            params.bottomMargin = dp(8);
+            imageList.addView(check, params);
         }
     }
 
-// 方法作用：处理 uploadCurrentPack 对应的输入并返回或更新相关结果（uploadCurrentPack）。
     private void uploadCurrentPack() {
-        EmojiSelectionStore.Selection selection = currentSelection();
-        EmojiCatalog.Pack pack = selection == null ? null : selection.getPack();
+        EmojiCatalog.Pack pack = currentPack();
         if (pack == null) {
-            toast("当前没有可上传的表情包");
+            UiSupport.toast(this, "当前没有可上传的表情包");
             return;
         }
         String baseUrl = ImageHostingClient.getConfiguredBaseUrl(this);
         if (baseUrl.trim().isEmpty()) {
-            toast("请先配置云端地址");
+            UiSupport.toast(this, "请先配置云端地址");
             return;
         }
         setBusy(true, "正在上传当前表情包…");
@@ -200,30 +328,32 @@ public final class CloudActivity extends AppCompatActivity {
                         client.upload(machineCode, stored.getFile(), item.getName(), item.getMimeType());
                         uploaded++;
                     } catch (Exception exception) {
+                        UiSupport.logFailure(Log.WARN, UiSupport.TAG_CLOUD, "uploadItem",
+                                exception, "itemId=" + item.getId());
                         failed++;
                     }
                 }
                 int finalUploaded = uploaded;
                 int finalFailed = failed;
-                runOnUiThread(() -> setBusy(false,
-                        "已上传 " + finalUploaded + " 张，失败 " + finalFailed + " 张"));
+                runOnUiThread(() -> {
+                    setBusy(false, "已上传 " + finalUploaded + " 张，失败 " + finalFailed + " 张");
+                    loadRemoteImages();
+                });
             } catch (Exception exception) {
-                runOnUiThread(() -> setFailure(exception));
+                runOnUiThread(() -> setFailure("uploadPack", exception));
             }
         });
     }
 
-// 方法作用：处理 syncToCurrentPack 对应的输入并返回或更新相关结果（syncToCurrentPack）。
     private void syncToCurrentPack() {
-        EmojiSelectionStore.Selection selection = currentSelection();
-        EmojiCatalog.Pack pack = selection == null ? null : selection.getPack();
+        EmojiCatalog.Pack pack = currentPack();
         if (pack == null) {
-            toast("当前没有可同步的表情包");
+            UiSupport.toast(this, "当前没有可同步的表情包");
             return;
         }
         String baseUrl = ImageHostingClient.getConfiguredBaseUrl(this);
         if (baseUrl.trim().isEmpty()) {
-            toast("请先配置云端地址");
+            UiSupport.toast(this, "请先配置云端地址");
             return;
         }
         setBusy(true, "正在同步云端图片…");
@@ -255,19 +385,20 @@ public final class CloudActivity extends AppCompatActivity {
                 }
                 int finalImported = imported;
                 int finalDuplicate = duplicate;
-                runOnUiThread(() -> setBusy(false,
-                        "已同步 " + finalImported + " 张，重复 " + finalDuplicate + " 张"));
+                runOnUiThread(() -> {
+                    updateHeader();
+                    setBusy(false, "已同步 " + finalImported + " 张，重复 " + finalDuplicate + " 张");
+                });
             } catch (Exception exception) {
-                runOnUiThread(() -> setFailure(exception));
+                runOnUiThread(() -> setFailure("syncToCurrentPack", exception));
             }
         });
     }
 
-// 方法作用：处理 confirmDeleteSelected 对应的输入并返回或更新相关结果（confirmDeleteSelected）。
     private void confirmDeleteSelected() {
         List<ImageHostingClient.RemoteImage> selected = selectedImages();
         if (selected.isEmpty()) {
-            toast("请至少选择一张云端图片");
+            UiSupport.toast(this, "请至少选择一张云端图片");
             return;
         }
         new AlertDialog.Builder(this)
@@ -279,7 +410,6 @@ public final class CloudActivity extends AppCompatActivity {
                 .show();
     }
 
-// 方法作用：删除目标数据并清理相关引用或临时文件（deleteSelected）。
     private void deleteSelected(List<ImageHostingClient.RemoteImage> selected) {
         setBusy(true, "正在批量删除云端图片…");
         executor.execute(() -> {
@@ -294,6 +424,8 @@ public final class CloudActivity extends AppCompatActivity {
                         client.delete(machineCode, image);
                         deleted++;
                     } catch (Exception exception) {
+                        UiSupport.logFailure(Log.WARN, UiSupport.TAG_CLOUD, "deleteRemoteItem",
+                                exception, null);
                         failed++;
                     }
                 }
@@ -304,21 +436,23 @@ public final class CloudActivity extends AppCompatActivity {
                     loadRemoteImages();
                 });
             } catch (Exception exception) {
-                runOnUiThread(() -> setFailure(exception));
+                runOnUiThread(() -> setFailure("deleteSelected", exception));
             }
         });
     }
 
-// 方法作用：显示或打开对应的交互界面（showAddressDialog）。
     private void showAddressDialog() {
-        final android.widget.EditText input = new android.widget.EditText(this);
+        EditText input = new EditText(this);
         input.setSingleLine(true);
         input.setText(ImageHostingClient.getConfiguredBaseUrl(this));
         input.setSelection(input.length());
+        LinearLayout holder = new LinearLayout(this);
+        holder.setPadding(dp(20), dp(8), dp(20), 0);
+        holder.addView(input, UiSupport.matchWrap());
         new AlertDialog.Builder(this)
                 .setTitle("修改云端地址")
                 .setMessage("例如 https://your-project.vercel.app")
-                .setView(input)
+                .setView(holder)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("保存", (dialog, which) -> {
                     String value = input.getText().toString().trim();
@@ -330,23 +464,22 @@ public final class CloudActivity extends AppCompatActivity {
                         updateHeader();
                         loadRemoteImages();
                     } catch (IllegalArgumentException exception) {
-                        toast(exception.getMessage());
+                        UiSupport.toast(this, exception.getMessage());
                     }
                 })
                 .show();
     }
 
-// 方法作用：处理 currentSelection 对应的输入并返回或更新相关结果（currentSelection）。
     @Nullable
-    private EmojiSelectionStore.Selection currentSelection() {
+    private EmojiCatalog.Pack currentPack() {
         try {
-            return EmojiSelectionStore.resolve(this, EmojiFileStore.getCatalog(this));
+            return EmojiSelectionStore.resolve(this, EmojiFileStore.getCatalog(this)).getPack();
         } catch (Exception exception) {
+            UiSupport.logFailure(Log.WARN, UiSupport.TAG_CATALOG, "resolveCurrentPack", exception, null);
             return null;
         }
     }
 
-// 方法作用：根据候选条件选择并返回目标项（selectedImages）。
     private List<ImageHostingClient.RemoteImage> selectedImages() {
         List<ImageHostingClient.RemoteImage> selected = new ArrayList<>();
         for (int index = 0; index < imageChecks.size(); index++) {
@@ -357,97 +490,32 @@ public final class CloudActivity extends AppCompatActivity {
         return selected;
     }
 
-// 方法作用：更新对象状态或注册回调（setBusy）。
     private void setBusy(boolean value, String message) {
         deleteButton.setEnabled(!value);
+        selectAllButton.setEnabled(!value);
         imageList.setEnabled(!value);
-        for (Button button : actionButtons) {
-            button.setEnabled(!value);
-        }
+        UiSupport.setChildrenEnabled(actionsRow, !value);
         if (message != null) {
             statusView.setText(message);
         }
     }
 
-// 方法作用：更新对象状态或注册回调（setFailure）。
-    private void setFailure(Exception exception) {
-        setBusy(false, "云端操作失败：" + readableMessage(exception));
+    private void setFailure(String operation, Exception exception) {
+        UiSupport.logFailure(Log.ERROR, UiSupport.TAG_CLOUD, operation, exception, null);
+        setBusy(false, "云端操作失败：" + UiSupport.readableMessage(exception));
     }
 
-// 方法作用：创建统一样式的按钮并绑定点击监听器（button）。
-    private Button button(String text, View.OnClickListener listener) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setMinWidth(0);
-        button.setMinHeight(0);
-        button.setPadding(dp(4), 0, dp(4), 0);
-        button.setOnClickListener(listener);
-        return button;
-    }
-
-// 方法作用：创建统一样式的文本标签（label）。
-    private TextView label(String text, int size) {
-        TextView label = new TextView(this);
-        label.setText(text);
-        label.setTextSize(size);
-        label.setTextColor(primaryTextColor());
-        label.setGravity(Gravity.CENTER_VERTICAL);
-        return label;
-    }
-
-// 方法作用：创建匹配父容器尺寸的布局参数（matchWrap）。
-    private LinearLayout.LayoutParams matchWrap() {
-        return new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-    }
-
-// 方法作用：处理 surfaceColor 对应的输入并返回或更新相关结果（surfaceColor）。
-    private int surfaceColor() {
-        return isNightMode() ? 0xff121212 : 0xfffafafa;
-    }
-
-// 方法作用：处理 primaryTextColor 对应的输入并返回或更新相关结果（primaryTextColor）。
-    private int primaryTextColor() {
-        return isNightMode() ? 0xfff2f2f2 : 0xff202124;
-    }
-
-// 方法作用：处理 secondaryTextColor 对应的输入并返回或更新相关结果（secondaryTextColor）。
-    private int secondaryTextColor() {
-        return isNightMode() ? 0xffb7b7b7 : 0xff686b70;
-    }
-
-// 方法作用：判断当前对象是否满足指定条件（isNightMode）。
-    private boolean isNightMode() {
-        int mask = getResources().getConfiguration().uiMode
-                & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
-        return mask == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-    }
-
-// 方法作用：处理 dp 对应的输入并返回或更新相关结果（dp）。
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return UiSupport.dp(this, value);
     }
 
-// 方法作用：在相关数据表示之间进行转换（toast）。
-    private void toast(String message) {
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-    }
-
-// 方法作用：从输入源读取并转换数据（readableMessage）。
-    private static String readableMessage(Exception exception) {
-        String message = exception.getMessage();
-        return message == null || message.trim().isEmpty() ? "未知错误" : message.trim();
-    }
-
-// 方法作用：将输入值格式化为用户可读文本（formatBytes）。
     private static String formatBytes(long bytes) {
         if (bytes < 1024L) {
             return bytes + " B";
         }
         if (bytes < 1024L * 1024L) {
-            return String.format(java.util.Locale.US, "%.1f KB", bytes / 1024f);
+            return String.format(Locale.US, "%.1f KB", bytes / 1024f);
         }
-        return String.format(java.util.Locale.US, "%.1f MB", bytes / (1024f * 1024f));
+        return String.format(Locale.US, "%.1f MB", bytes / (1024f * 1024f));
     }
 }

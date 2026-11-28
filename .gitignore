@@ -16,6 +16,7 @@ captures/
 *.class
 /app/release/
 /restrict
+/plan
 
 # Machine-local SDK, signing, and service configuration
 local.properties

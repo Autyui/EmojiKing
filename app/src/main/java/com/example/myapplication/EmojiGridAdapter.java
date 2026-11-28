@@ -4,8 +4,10 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -14,6 +16,7 @@ import android.widget.BaseAdapter;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.TextView;
 import android.util.LruCache;
 
 import com.example.myapplication.catalog.EmojiCatalog;
@@ -25,7 +28,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-/**表情网格适配器，把 EmojiCatalog.Item（表情数据）渲染成界面上的一个个格子，并管理图片的异步加载和内存缓存*/
+
+/** 表情网格适配器，把表情条目渲染成圆角卡片并管理缩略图异步解码与缓存。 */
 public final class EmojiGridAdapter extends BaseAdapter {
     private final Context context;
     private final int cellHeight;
@@ -43,13 +47,12 @@ public final class EmojiGridAdapter extends BaseAdapter {
 
     public EmojiGridAdapter(Context context, int cellHeightDp, int targetSizeDp) {
         this.context = context;
-        this.cellHeight = dp(cellHeightDp);
-        this.targetPixels = dp(targetSizeDp);
+        this.cellHeight = UiSupport.dp(context, cellHeightDp);
+        this.targetPixels = UiSupport.dp(context, targetSizeDp);
         int cacheKilobytes = (int) Math.min(
                 Integer.MAX_VALUE,
                 Runtime.getRuntime().maxMemory() / 1024L / 16L);
         this.thumbnails = new LruCache<String, Bitmap>(cacheKilobytes) {
-// 方法作用：返回缓存位图占用的内存大小（sizeOf）。
             @Override
             protected int sizeOf(String key, Bitmap bitmap) {
                 return Math.max(1, bitmap.getByteCount() / 1024);
@@ -57,13 +60,11 @@ public final class EmojiGridAdapter extends BaseAdapter {
         };
     }
 
-// 方法作用：更新对象状态或注册回调（setItems）。
     public void setItems(List<EmojiCatalog.Item> items) {
         this.items = new ArrayList<>(items);
         notifyDataSetChanged();
     }
 
-// 方法作用：处理 release 对应的输入并返回或更新相关结果（release）。
     public void release() {
         released = true;
         decodeExecutor.shutdownNow();
@@ -71,7 +72,6 @@ public final class EmojiGridAdapter extends BaseAdapter {
         pendingKeys.clear();
     }
 
-// 方法作用：更新对象状态或注册回调（setSelectionMode）。
     public void setSelectionMode(boolean enabled, Set<String> selectedIds) {
         selectionMode = enabled;
         this.selectedIds = enabled
@@ -80,25 +80,21 @@ public final class EmojiGridAdapter extends BaseAdapter {
         notifyDataSetChanged();
     }
 
-// 方法作用：读取并返回持久化或运行时状态（getCount）。
     @Override
     public int getCount() {
         return items.size();
     }
 
-// 方法作用：读取并返回持久化或运行时状态（getItem）。
     @Override
     public EmojiCatalog.Item getItem(int position) {
         return items.get(position);
     }
 
-// 方法作用：读取并返回持久化或运行时状态（getItemId）。
     @Override
     public long getItemId(int position) {
         return items.get(position).getId().hashCode();
     }
 
-// 方法作用：读取并返回持久化或运行时状态（getView）。
     @Override
     public View getView(int position, View convertView, ViewGroup parent) {
         FrameLayout cell = convertView instanceof FrameLayout
@@ -106,6 +102,7 @@ public final class EmojiGridAdapter extends BaseAdapter {
                 : createCell();
         ImageView image = (ImageView) cell.getChildAt(0);
         CheckBox checkBox = (CheckBox) cell.getChildAt(1);
+        TextView noteBadge = (TextView) cell.getChildAt(2);
         EmojiCatalog.Item item = getItem(position);
         image.setContentDescription(item.getName());
         image.setImageDrawable(null);
@@ -120,16 +117,28 @@ public final class EmojiGridAdapter extends BaseAdapter {
             image.setImageResource(android.R.drawable.ic_menu_gallery);
             scheduleThumbnail(item, cacheKey);
         }
-        boolean selected = selectedIds.contains(item.getId());
+
+        boolean selected = selectionMode && selectedIds.contains(item.getId());
         checkBox.setVisibility(selectionMode ? View.VISIBLE : View.GONE);
         checkBox.setChecked(selected);
         checkBox.setContentDescription(item.getName() + (selected ? "，已勾选" : "，未勾选"));
-        cell.setBackgroundColor(selectionMode && selected ? 0xffdbeafe : Color.TRANSPARENT);
+
+        boolean hasNote = !selectionMode && !item.getNote().isEmpty();
+        noteBadge.setVisibility(hasNote ? View.VISIBLE : View.GONE);
+        if (hasNote) {
+            noteBadge.setText(item.getNote());
+        }
+
+        int radius = UiSupport.dp(context, 14);
+        int borderWidth = Math.max(1, UiSupport.dp(context, selected ? 2 : 1));
+        int fill = selected ? UiSupport.selectedColor(context) : UiSupport.cardColor(context);
+        int border = selected ? UiSupport.selectedBorderColor(context) : UiSupport.dividerColor(context);
+        cell.setBackground(UiSupport.roundedRect(fill, border, borderWidth, radius));
+        cell.setElevation(UiSupport.dp(context, selected ? 4 : 1));
         cell.setContentDescription(item.getName() + (selectionMode ? "，点击切换勾选" : ""));
         return cell;
     }
 
-// 方法作用：处理 scheduleThumbnail 对应的输入并返回或更新相关结果（scheduleThumbnail）。
     private void scheduleThumbnail(EmojiCatalog.Item item, String cacheKey) {
         if (released || !pendingKeys.add(cacheKey)) {
             return;
@@ -140,15 +149,15 @@ public final class EmojiGridAdapter extends BaseAdapter {
                 bitmap = decodeThumbnail(
                         EmojiFileStore.getManagedFile(context, item).getAbsolutePath(),
                         targetPixels);
-            } catch (Exception ignored) {
-                // The main thread displays the unavailable-image state.
+            } catch (Exception error) {
+                UiSupport.logFailure(Log.WARN, UiSupport.TAG_CATALOG,
+                        "decodeThumbnail", error, "itemId=" + item.getId());
             }
             Bitmap result = bitmap;
             mainHandler.post(() -> completeThumbnail(cacheKey, result));
         });
     }
 
-// 方法作用：处理 completeThumbnail 对应的输入并返回或更新相关结果（completeThumbnail）。
     private void completeThumbnail(String cacheKey, Bitmap bitmap) {
         pendingKeys.remove(cacheKey);
         if (released) {
@@ -173,14 +182,17 @@ public final class EmojiGridAdapter extends BaseAdapter {
         }
     }
 
-// 方法作用：创建并返回新的业务对象或界面对象（createCell）。
     private FrameLayout createCell() {
         FrameLayout cell = new FrameLayout(context);
         cell.setLayoutParams(new AbsListView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 cellHeight));
 
-        ImageView image = createImageView();
+        ImageView image = new ImageView(context);
+        image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        int pad = UiSupport.dp(context, 8);
+        image.setPadding(pad, pad, pad, pad);
+        image.setBackgroundColor(Color.TRANSPARENT);
         cell.addView(image, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -189,22 +201,33 @@ public final class EmojiGridAdapter extends BaseAdapter {
         checkBox.setClickable(false);
         checkBox.setFocusable(false);
         checkBox.setVisibility(View.GONE);
-        FrameLayout.LayoutParams checkParams = new FrameLayout.LayoutParams(
-                dp(36), dp(36), Gravity.TOP | Gravity.END);
-        cell.addView(checkBox, checkParams);
+        int boxSize = UiSupport.dp(context, 32);
+        cell.addView(checkBox, new FrameLayout.LayoutParams(
+                boxSize, boxSize, Gravity.TOP | Gravity.END));
+
+        TextView noteBadge = new TextView(context);
+        noteBadge.setTextSize(10);
+        noteBadge.setSingleLine(true);
+        noteBadge.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        noteBadge.setTypeface(null, Typeface.BOLD);
+        noteBadge.setTextColor(UiSupport.selectedTextColor(context));
+        int hPad = UiSupport.dp(context, 6);
+        int vPad = UiSupport.dp(context, 2);
+        noteBadge.setPadding(hPad, vPad, hPad, vPad);
+        noteBadge.setBackground(UiSupport.roundedRect(
+                UiSupport.isNightMode(context) ? 0xd91e3a5f : 0xe6dbeafe,
+                Color.TRANSPARENT, 0, UiSupport.dp(context, 8)));
+        noteBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.START);
+        int margin = UiSupport.dp(context, 5);
+        badgeParams.setMargins(margin, 0, margin, margin);
+        cell.addView(noteBadge, badgeParams);
         return cell;
     }
 
-// 方法作用：创建并返回新的业务对象或界面对象（createImageView）。
-    private ImageView createImageView() {
-        ImageView image = new ImageView(context);
-        image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        image.setPadding(dp(6), dp(6), dp(6), dp(6));
-        image.setBackgroundColor(Color.TRANSPARENT);
-        return image;
-    }
-
-// 方法作用：解码输入内容并生成可用对象（decodeThumbnail）。
     private static Bitmap decodeThumbnail(String path, int targetPixels) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
@@ -220,10 +243,5 @@ public final class EmojiGridAdapter extends BaseAdapter {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inSampleSize = sample;
         return BitmapFactory.decodeFile(path, options);
-    }
-
-// 方法作用：处理 dp 对应的输入并返回或更新相关结果（dp）。
-    private int dp(int value) {
-        return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 }
