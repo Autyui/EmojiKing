@@ -105,7 +105,7 @@ public class EmojiInputMethodService extends InputMethodService {
     private String selectedItemId;
     private boolean textMode = true;
     private boolean englishMode;
-    private boolean englishUppercase;
+    private boolean uppercase;
     private int textPage;
     private int symbolCategory;
     private final StringBuilder pinyinBuffer = new StringBuilder();
@@ -327,7 +327,7 @@ public class EmojiInputMethodService extends InputMethodService {
             previousWord = "";
             textMode = !textMode;
             englishMode = false;
-            englishUppercase = false;
+            uppercase = false;
             textPage = 0;
             candidateExpanded = false;
             resetSpelling();
@@ -530,7 +530,9 @@ public class EmojiInputMethodService extends InputMethodService {
         } else if (textPage == 2) {
             modeLabel = "数字键盘";
         } else if (englishMode) {
-            modeLabel = englishUppercase ? "英文 · 大写" : "英文";
+            modeLabel = uppercase ? "英文 · 大写" : "英文";
+        } else if (uppercase) {
+            modeLabel = "中文 · 大写";
         } else if (pinyinDictionary == null) {
             modeLabel = "中文 · 加载中";
         } else if (pinyinDictionary.isEmpty()) {
@@ -767,20 +769,20 @@ public class EmojiInputMethodService extends InputMethodService {
             row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, sideSpacerWeight));
         }
         if (withSideControls) {
-            int shiftFill = englishUppercase
+            int shiftFill = uppercase
                     ? (customBackgroundActive ? 0xb32563eb : UiSupport.selectedColor(this))
                     : controlKeyColor();
-            int shiftText = englishUppercase
+            int shiftText = uppercase
                     ? (customBackgroundActive ? Color.WHITE : UiSupport.selectedTextColor(this))
                     : primaryTextColor();
-            addKey(row, "⇧", englishUppercase ? "切换到小写" : "切换到大写",
+            String shiftAction = uppercase ? (englishMode ? "切换到小写" : "恢复拼音输入") : "切换到大写";
+            addKey(row, "⇧", shiftAction,
                     view -> toggleCase(), 1.5f, 18, shiftFill,
                     controlKeyShadowColor(), Color.TRANSPARENT, shiftText);
         }
         for (int index = 0; index < keys.length(); index++) {
             String baseKey = String.valueOf(keys.charAt(index));
-            String key = !englishMode || !englishUppercase
-                    ? baseKey.toLowerCase(Locale.ROOT) : baseKey;
+            String key = uppercase ? baseKey : baseKey.toLowerCase(Locale.ROOT);
             String hint = topDigits != null && index < topDigits.length()
                     ? String.valueOf(topDigits.charAt(index)) : null;
             addLetterKey(row, key, baseKey, hint);
@@ -1018,9 +1020,8 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void appendPinyin(String key) {
-        if (englishMode) {
-            commitText(englishUppercase ? key.toUpperCase(Locale.ROOT)
-                    : key.toLowerCase(Locale.ROOT));
+        if (uppercase || englishMode) {
+            commitText(uppercase ? key.toUpperCase(Locale.ROOT) : key.toLowerCase(Locale.ROOT));
             return;
         }
         if (pinyinBuffer.length() == 0) compositionStart = previousWord.isEmpty() ? selectionStart : contextEnd;
@@ -1031,16 +1032,12 @@ public class EmojiInputMethodService extends InputMethodService {
     private void toggleLanguage() {
         commitPinyin();
         englishMode = !englishMode;
-        englishUppercase = false;
+        uppercase = false;
         refreshInputMode();
     }
 
     private void toggleCase() {
-        if (!englishMode) {
-            commitPinyin();
-            englishMode = true;
-        }
-        englishUppercase = !englishUppercase;
+        uppercase = !uppercase;
         refreshInputMode();
     }
 
