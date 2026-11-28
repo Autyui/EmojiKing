@@ -6,6 +6,8 @@ EmojiKing 是一款面向 Android 的本地表情图库和中文输入法。它�
 
 EmojiKing 支持 Android 5.0 及以上系统，正式签名 APK 通过 [GitHub Releases](https://github.com/Autyui/EmojiKing/releases) 分发。首次使用时，在系统输入法设置中启用 EmojiKing，再切换到该键盘。
 
+**从 v1.0.0 迁移：** v1.1.0 更换了发布签名，Android 会拒绝直接覆盖安装。卸载旧版会清除应用私有图库、分类、备注和个人选词。请先确认要保留的图片在系统相册或其他位置有副本，再卸载旧版并安装 [v1.1.0 APK](https://github.com/Autyui/EmojiKing/releases/download/v1.1.0/EmojiKing-v1.1.0.apk)。
+
 输入 `woshishi` 可以整句选“我试试”，也可以先输入 `wo` 选“我”，再点联想词“试试”。键盘左侧的正脸头像可打开表情包，点 `ABC` 返回打字。
 
 遇到词库里没有的名字，可以在同一次输入中逐字选。比如输入 `xier`，先看到整词“希尔”。展开候选，点 `xi` 找到“希”，此时还剩 `er`，再选“儿”就会上屏“希儿”。选错首字可以按退格重选。下次输入 `xier`，就能直接选“希儿”。
@@ -46,7 +48,7 @@ $env:JAVA_HOME = 'E:\Tools\android\jre'
 .\gradlew.bat :app:assembleDebug
 ```
 
-生成 release 构建后，使用与现有发布版本相同的密钥签名 APK，并用 Android SDK 的 `apksigner verify --print-certs` 核对证书。
+生成 release 构建后，使用 v1.1.0 的发布密钥签名。用 Android SDK 的 `apksigner verify --print-certs` 核对发布证书 SHA-256 指纹 `23a6c860b644466f261c7930fe50ae055828f5f474a72cdc49a05fc563a57498`。
 
 ```powershell
 .\gradlew.bat :app:assembleRelease
