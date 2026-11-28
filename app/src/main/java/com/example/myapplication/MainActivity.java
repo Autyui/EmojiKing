@@ -1,9 +1,8 @@
 package com.example.myapplication;
 
-import android.Manifest;
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -30,13 +29,13 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.ScrollView;
 import android.widget.Toast;
 
-import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.core.content.ContextCompat;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
 
 import com.example.myapplication.catalog.EmojiCatalog;
 import com.example.myapplication.catalog.LocalEmojiCatalogRepository;
@@ -55,7 +54,6 @@ import java.util.concurrent.Executors;
 public class MainActivity extends AppCompatActivity {
     private static final int REQUEST_PICK_IMAGES = 1001;
     private static final int REQUEST_PICK_DIRECTORY = 1002;
-    private static final int REQUEST_READ_IMAGES = 1003;
     private static final int REQUEST_PICK_KEYBOARD_BACKGROUND = 1004;
 
     private final ExecutorService importExecutor = Executors.newSingleThreadExecutor();
@@ -82,13 +80,22 @@ public class MainActivity extends AppCompatActivity {
     private boolean batchDeleteMode;
     private String batchDeletePackId;
     private boolean importBusy;
-    private boolean openDirectoryAfterPermission;
+    private String pendingImportPackId;
 
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            pendingImportPackId = savedInstanceState.getString("pendingImportPackId");
+        }
         setContentView(buildMainLayout());
         reloadCatalog(null, null);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("pendingImportPackId", pendingImportPackId);
     }
 
     private View buildMainLayout() {
@@ -260,7 +267,7 @@ public class MainActivity extends AppCompatActivity {
         bottomDock.addView(status, statusParams);
 
         Button addImages = UiSupport.makeButton(
-                this, "+ 导入图片", "向当前表情包添加图片", view -> openImagePicker());
+                this, "+ 导入图片", "向当前表情包添加图片", view -> showImportSheet());
         addImages.setTextSize(14);
         addImages.setTypeface(null, Typeface.BOLD);
         addImages.setTextColor(Color.WHITE);
@@ -957,16 +964,127 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-    private void openImagePicker() {
-        if (selectedPack() == null) {
+    private void showImportSheet() {
+        EmojiCatalog.Pack pack = selectedPack();
+        if (pack == null) {
             UiSupport.toast(this, "请先添加并选择一个表情包");
             return;
         }
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(20), dp(12), dp(20), dp(20));
+        panel.setBackground(UiSupport.roundedRect(UiSupport.toolbarColor(this), Color.TRANSPARENT, 0, dp(20)));
+        scroll.addView(panel);
+        View handle = new View(this);
+        handle.setBackground(UiSupport.roundedRect(UiSupport.dividerColor(this), Color.TRANSPARENT, 0, dp(2)));
+        LinearLayout.LayoutParams handleParams = new LinearLayout.LayoutParams(dp(36), dp(4));
+        handleParams.gravity = Gravity.CENTER_HORIZONTAL;
+        handleParams.bottomMargin = dp(14);
+        panel.addView(handle, handleParams);
+        TextView title = UiSupport.makeLabel(this, "添加图片", 22, UiSupport.primaryTextColor(this), Gravity.START);
+        title.setTypeface(null, Typeface.BOLD);
+        panel.addView(title);
+        TextView destination = UiSupport.makeLabel(this, "添加到 · " + pack.getName(), 14,
+                UiSupport.secondaryTextColor(this), Gravity.START);
+        destination.setSingleLine();
+        destination.setEllipsize(TextUtils.TruncateAt.END);
+        destination.setPadding(0, dp(3), 0, dp(14));
+        panel.addView(destination);
+
+        addSourceRow(panel, sheet, "手机相册", "按照片或相册多选", android.R.drawable.ic_menu_gallery,
+                true, () -> openAlbum(pack.getId()));
+        TextView locations = UiSupport.makeLabel(this, "常用位置", 13, UiSupport.secondaryTextColor(this), Gravity.START);
+        locations.setPadding(dp(4), dp(16), 0, dp(3));
+        panel.addView(locations);
+        addSourceRow(panel, sheet, "QQ 图片", "Pictures/QQ", android.R.drawable.ic_menu_gallery,
+                false, () -> openDocuments(pack.getId(), "Pictures/QQ"));
+        addSourceRow(panel, sheet, "相机照片", "DCIM/Camera", android.R.drawable.ic_menu_camera,
+                false, () -> openDocuments(pack.getId(), "DCIM/Camera"));
+        panel.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(-1, dp(1)));
+        LinearLayout actions = new LinearLayout(this);
+        actions.setPadding(0, dp(10), 0, 0);
+        for (String action : new String[]{"浏览文件", "导入整个文件夹"}) {
+            Button button = headerChip(action, action, view -> {
+                sheet.dismiss();
+                if (action.equals("浏览文件")) openDocuments(pack.getId(), null);
+                else launchImport(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_DIRECTORY, pack.getId());
+            });
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(46), 1);
+            if (actions.getChildCount() > 0) params.leftMargin = dp(10);
+            actions.addView(button, params);
+        }
+        panel.addView(actions);
+        sheet.setContentView(scroll);
+        ((View) scroll.getParent()).setBackgroundColor(Color.TRANSPARENT);
+        sheet.getBehavior().setState(com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
+        sheet.show();
+    }
+
+    private void addSourceRow(LinearLayout panel, BottomSheetDialog sheet, String name, String detail,
+            int icon, boolean featured, Runnable open) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(13), dp(8), dp(13), dp(8));
+        row.setBackground(UiSupport.roundedRipple(this, featured ? UiSupport.selectedColor(this)
+                : UiSupport.toolbarColor(this), Color.TRANSPARENT, 0, dp(14)));
+        row.setFocusable(true);
+        row.setContentDescription(name + "，" + detail);
+        row.setOnClickListener(view -> { sheet.dismiss(); open.run(); });
+        ImageView image = new ImageView(this);
+        image.setImageResource(icon);
+        image.setColorFilter(UiSupport.accentColor(this));
+        row.addView(image, new LinearLayout.LayoutParams(dp(26), dp(26)));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.setPadding(dp(14), 0, dp(8), 0);
+        TextView label = UiSupport.makeLabel(this, name, 16, UiSupport.primaryTextColor(this), Gravity.START);
+        label.setTypeface(null, Typeface.BOLD);
+        labels.addView(label);
+        labels.addView(UiSupport.makeLabel(this, detail, 13, UiSupport.secondaryTextColor(this), Gravity.START));
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        row.addView(UiSupport.makeLabel(this, "›", 23, UiSupport.secondaryTextColor(this), Gravity.CENTER));
+        row.setMinimumHeight(dp(featured ? 70 : 60));
+        panel.addView(row, UiSupport.matchWrap());
+    }
+
+    private void openAlbum(String packId) {
+        // 新版及回移的系统照片选择器都通过这个公开 action 提供逐项读授权。
+        Intent photos = new Intent("android.provider.action.PICK_IMAGES").setType("image/*");
+        photos.putExtra("android.provider.extra.PICK_IMAGES_MAX", 20);
+        pendingImportPackId = packId;
+        try {
+            startActivityForResult(photos, REQUEST_PICK_IMAGES);
+        } catch (ActivityNotFoundException unavailable) {
+            Intent gallery = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*");
+            gallery.addCategory(Intent.CATEGORY_OPENABLE);
+            gallery.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            launchImport(gallery, REQUEST_PICK_IMAGES, packId);
+        }
+    }
+
+    private void openDocuments(String packId, @Nullable String relativePath) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*");
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("image/*");
         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        startActivityForResult(intent, REQUEST_PICK_IMAGES);
+        if (relativePath != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents", "primary:" + relativePath));
+        } else if (relativePath != null) {
+            UiSupport.toast(this, "请选择 " + relativePath);
+        }
+        launchImport(intent, REQUEST_PICK_IMAGES, packId);
+    }
+
+    private void launchImport(Intent intent, int request, String packId) {
+        pendingImportPackId = packId;
+        try {
+            startActivityForResult(intent, request);
+        } catch (ActivityNotFoundException unavailable) {
+            pendingImportPackId = null;
+            UiSupport.toast(this, "未找到可用的系统选择器");
+        }
     }
 
     private void openKeyboardBackgroundPicker() {
@@ -1009,96 +1127,22 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void requestDirectoryImport() {
-        if (selectedPack() == null) {
-            UiSupport.toast(this, "请先添加并选择一个表情包");
-            return;
-        }
-        if (needsLegacyReadPermission()) {
-            openDirectoryAfterPermission = true;
-            requestPermissions(
-                    new String[]{Manifest.permission.READ_EXTERNAL_STORAGE},
-                    REQUEST_READ_IMAGES);
-        } else {
-            openDirectoryPicker();
-        }
-    }
-
-    private void requestSharedImageAccess() {
-        if (needsLegacyReadPermission()) {
-            openDirectoryAfterPermission = false;
-            requestPermissions(
-                    new String[]{Manifest.permission.READ_EXTERNAL_STORAGE},
-                    REQUEST_READ_IMAGES);
-        } else {
-            UiSupport.toast(this, "当前系统使用文件选择器逐项授权；受保护目录无法通过普通权限开放");
-        }
-    }
-
-    private boolean needsLegacyReadPermission() {
-        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                && Build.VERSION.SDK_INT <= Build.VERSION_CODES.S_V2
-                && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED;
-    }
-
-    private void openDirectoryPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            intent.putExtra(
-                    DocumentsContract.EXTRA_INITIAL_URI,
-                    Uri.parse("content://com.android.externalstorage.documents/root/primary"));
-        }
-        startActivityForResult(intent, REQUEST_PICK_DIRECTORY);
-    }
-
-    @Override
-    public void onRequestPermissionsResult(
-            int requestCode,
-            @NonNull String[] permissions,
-            @NonNull int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != REQUEST_READ_IMAGES) {
-            return;
-        }
-        boolean granted = grantResults.length > 0
-                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-        UiSupport.toast(this, granted
-                ? "共享图片读取权限已获得"
-                : "权限未获得，仍可通过系统选择器授权可见目录");
-        if (openDirectoryAfterPermission) {
-            openDirectoryAfterPermission = false;
-            openDirectoryPicker();
-        }
-    }
-
     @Override
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null) {
-            return;
-        }
-        if (requestCode == REQUEST_PICK_IMAGES) {
-            List<Uri> sources = extractUris(data);
-            if (!sources.isEmpty()) {
-                runImport(sources, selectedPackId);
+        if (requestCode == REQUEST_PICK_IMAGES || requestCode == REQUEST_PICK_DIRECTORY) {
+            String packId = pendingImportPackId;
+            pendingImportPackId = null;
+            if (packId == null || resultCode != RESULT_OK || data == null) return;
+            if (requestCode == REQUEST_PICK_DIRECTORY) {
+                if (data.getData() != null) runDirectoryImport(data.getData(), packId);
+            } else {
+                List<Uri> sources = extractUris(data);
+                if (!sources.isEmpty()) runImport(sources, packId);
             }
-        } else if (requestCode == REQUEST_PICK_KEYBOARD_BACKGROUND
-                && data.getData() != null) {
+        } else if (requestCode == REQUEST_PICK_KEYBOARD_BACKGROUND && resultCode == RESULT_OK
+                && data != null && data.getData() != null) {
             saveKeyboardBackground(data.getData());
-        } else if (requestCode == REQUEST_PICK_DIRECTORY && data.getData() != null) {
-            Uri treeUri = data.getData();
-            if ((data.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
-                try {
-                    getContentResolver().takePersistableUriPermission(
-                            treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                } catch (SecurityException ignored) {
-                    // 临时授权已足够完成本次目录复制。
-                }
-            }
-            runDirectoryImport(treeUri, selectedPackId);
         }
     }
 
@@ -1181,8 +1225,7 @@ public class MainActivity extends AppCompatActivity {
                 .setItems(new String[]{
                         "选择键盘背景",
                         "恢复默认键盘背景",
-                        "从授权目录导入",
-                        "申请共享图片读取权限",
+                        "添加图片",
                         "打开系统输入法设置",
                         "弹出输入法选择器",
                         "应用内接收诊断",
@@ -1193,18 +1236,16 @@ public class MainActivity extends AppCompatActivity {
                     } else if (which == 1) {
                         clearKeyboardBackground();
                     } else if (which == 2) {
-                        requestDirectoryImport();
+                        showImportSheet();
                     } else if (which == 3) {
-                        requestSharedImageAccess();
-                    } else if (which == 4) {
                         startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
-                    } else if (which == 5) {
+                    } else if (which == 4) {
                         InputMethodManager manager = (InputMethodManager)
                                 getSystemService(INPUT_METHOD_SERVICE);
                         if (manager != null) {
                             manager.showInputMethodPicker();
                         }
-                    } else if (which == 6) {
+                    } else if (which == 5) {
                         showReceiveDiagnostics();
                     } else {
                         startActivity(new Intent(this, CloudActivity.class));

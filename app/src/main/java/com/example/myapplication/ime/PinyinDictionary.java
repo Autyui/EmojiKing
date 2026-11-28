@@ -9,12 +9,14 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -162,6 +164,86 @@ final class PinyinDictionary {
 
     synchronized List<String> queryAll(String pinyin) {
         return queryAll(pinyin, "", true);
+    }
+
+    static final class Choice {
+        final String spelling;
+        final String text;
+
+        Choice(String spelling, String text) {
+            this.spelling = spelling;
+            this.text = text;
+        }
+    }
+
+    /** 按消耗的拼音分组，候选条和展开网格共享顺序，只为可见项构造 Choice。 */
+    static final class Candidates extends AbstractList<Choice> {
+        final Map<String, List<String>> groups = new LinkedHashMap<>();
+
+        @Override public int size() {
+            int count = 0;
+            for (List<String> words : groups.values()) count += words.size();
+            return count;
+        }
+
+        @Override public Choice get(int index) {
+            for (Map.Entry<String, List<String>> group : groups.entrySet()) {
+                List<String> words = group.getValue();
+                if (index < words.size()) return new Choice(group.getKey(), words.get(index));
+                index -= words.size();
+            }
+            throw new IndexOutOfBoundsException();
+        }
+    }
+
+    synchronized Candidates choices(String key, String previous, boolean personal) {
+        Candidates result = new Candidates();
+        result.groups.put(key, queryAll(key, previous, personal));
+        if (key.length() < 2) return result;
+
+        // 后缀可完整拼读时优先全拼；同样可行的切分都保留，如 xin+gan 与 xing+an。
+        int end = key.length();
+        int impossible = end + 1;
+        int[] cost = new int[end + 1];
+        int[] first = new int[end];
+        Arrays.fill(first, impossible);
+        for (int i = end - 1; i >= 0; i--) {
+            cost[i] = impossible;
+            List<Node> sounds = root.children == null ? null : root.children.get(key.charAt(i));
+            if (sounds == null) continue;
+            for (Node sound : sounds) {
+                if (sound.entries == null) continue;
+                int next = i + sound.syllable.length();
+                if (key.startsWith(sound.syllable, i) && (i > 0 || next < end)) {
+                    cost[i] = Math.min(cost[i], cost[next]);
+                    if (i == 0) first[next] = cost[next];
+                }
+                if (sound.syllable.length() > 1) {
+                    int abbreviated = 1 + cost[i + 1];
+                    cost[i] = Math.min(cost[i], abbreviated);
+                    if (i == 0) first[1] = Math.min(first[1], abbreviated);
+                }
+            }
+        }
+        if (cost[0] >= impossible || (syllables.contains(key) && cost[0] > 0)) return result;
+        for (int length = end - 1; length > 0; length--) {
+            if (first[length] != cost[0]) continue;
+            String prefix = key.substring(0, length);
+            List<Entry> entries = new ArrayList<>();
+            boolean shortForm = length == 1 && "aeo".indexOf(key.charAt(0)) < 0;
+            for (Node sound : root.children.get(key.charAt(0))) {
+                if (sound.entries != null && (sound.syllable.equals(prefix) || shortForm)) {
+                    entries.addAll(sound.entries);
+                }
+            }
+            Collections.sort(entries, BY_FREQUENCY);
+            Set<String> characters = new LinkedHashSet<>();
+            for (Entry entry : entries) {
+                if (entry.text.codePointCount(0, entry.text.length()) == 1) characters.add(entry.text);
+            }
+            if (!characters.isEmpty()) result.groups.put(prefix, new ArrayList<>(characters));
+        }
+        return result;
     }
 
     synchronized List<String> queryAll(String pinyin, String previous, boolean personal) {

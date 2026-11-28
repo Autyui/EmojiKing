@@ -34,6 +34,7 @@ import android.widget.FrameLayout;
 import android.widget.GridView;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -51,10 +52,14 @@ import com.example.myapplication.KeyboardBackgroundStore;
 import com.example.myapplication.R;
 import com.example.myapplication.UiSupport;
 import com.example.myapplication.catalog.EmojiCatalog;
+import com.example.myapplication.ime.PinyinDictionary.Choice;
+import com.example.myapplication.ime.PinyinDictionary.Candidates;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -79,7 +84,6 @@ public class EmojiInputMethodService extends InputMethodService {
     private LinearLayout candidateBar;
     private LinearLayout contentContainer;
     private ImageView keyboardBackground;
-    private Button modeSwitch;
     private Button hideButton;
     private Button idleModeChip;
     private Button candidateExpandButton;
@@ -100,6 +104,7 @@ public class EmojiInputMethodService extends InputMethodService {
     private int textPage;
     private int symbolCategory;
     private final StringBuilder pinyinBuffer = new StringBuilder();
+    private final List<Choice> fixed = new ArrayList<>();
     private HorizontalScrollView candidateScroll;
     private LinearLayout candidateStrip;
     private TextView composingLabel;
@@ -114,11 +119,8 @@ public class EmojiInputMethodService extends InputMethodService {
     private boolean customBackgroundActive;
     private long loadedBackgroundVersion = Long.MIN_VALUE;
     private Bitmap loadedBackgroundBitmap;
-    private List<String> currentCandidates = Collections.emptyList();
+    private Candidates currentCandidates = new Candidates();
     private String currentCandidatePinyin = "";
-    private List<String> expandedCandidates = Collections.emptyList();
-    private String expandedCandidatePinyin = "";
-    private boolean expandedCandidatesLoading;
     private boolean chooseFirstPending;
     private boolean candidateExpanded;
     private String previousWord = "";
@@ -253,11 +255,8 @@ public class EmojiInputMethodService extends InputMethodService {
         candidateGeneration++;
         chooseFirstPending = false;
         candidateExpanded = false;
-        currentCandidates = Collections.emptyList();
+        currentCandidates = new Candidates();
         currentCandidatePinyin = "";
-        expandedCandidates = Collections.emptyList();
-        expandedCandidatePinyin = "";
-        expandedCandidatesLoading = false;
         if (pinyinFloatBar != null) {
             pinyinFloatBar.setVisibility(View.GONE);
         }
@@ -296,23 +295,33 @@ public class EmojiInputMethodService extends InputMethodService {
         idleBar.setGravity(Gravity.CENTER_VERTICAL);
         idleBar.setPadding(dp(8), dp(4), dp(8), dp(4));
 
-        modeSwitch = makeToolbarButton(textMode ? "☺" : "ABC",
-                textMode ? "切换到表情图库" : "返回文字键盘",
-                textMode ? 19 : 13,
-                view -> {
-                    InputConnection connection = getCurrentInputConnection();
-                    if (connection != null) {
-                        connection.finishComposingText();
-                    }
-                    previousWord = "";
-                    textMode = !textMode;
-                    englishMode = false;
-                    englishUppercase = false;
-                    textPage = 0;
-                    candidateExpanded = false;
-                    pinyinBuffer.setLength(0);
-                    refreshInputMode();
-                });
+        View.OnClickListener switchPanel = view -> {
+            InputConnection connection = getCurrentInputConnection();
+            if (connection != null) {
+                connection.finishComposingText();
+            }
+            previousWord = "";
+            textMode = !textMode;
+            englishMode = false;
+            englishUppercase = false;
+            textPage = 0;
+            candidateExpanded = false;
+            resetSpelling();
+            refreshInputMode();
+        };
+        View modeSwitch;
+        if (textMode) {
+            ImageButton avatar = new ImageButton(this);
+            avatar.setImageResource(R.drawable.emoji_gallery_avatar);
+            avatar.setContentDescription("切换到表情图库");
+            avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            avatar.setPadding(0, 0, 0, 0);
+            avatar.setClipToOutline(true);
+            avatar.setOnClickListener(switchPanel);
+            modeSwitch = avatar;
+        } else {
+            modeSwitch = makeToolbarButton("ABC", "返回文字键盘", 13, switchPanel);
+        }
         modeSwitch.setBackground(UiSupport.roundedRipple(
                 this,
                 customBackgroundActive ? 0x55000000 : UiSupport.subtleFillColor(this),
@@ -1037,7 +1046,8 @@ public class EmojiInputMethodService extends InputMethodService {
     private void deleteLast() {
         previousWord = "";
         if (pinyinBuffer.length() > 0) {
-            pinyinBuffer.deleteCharAt(pinyinBuffer.length() - 1);
+            if (fixed.isEmpty()) pinyinBuffer.deleteCharAt(pinyinBuffer.length() - 1);
+            else fixed.remove(fixed.size() - 1);
             updateComposition();
             return;
         }
@@ -1060,33 +1070,49 @@ public class EmojiInputMethodService extends InputMethodService {
 
     private void clearComposition() {
         previousWord = "";
-        pinyinBuffer.setLength(0);
+        resetSpelling();
         updateComposition();
     }
 
+    private void resetSpelling() {
+        pinyinBuffer.setLength(0);
+        fixed.clear();
+        chooseFirstPending = false;
+    }
+
+    private String remainingPinyin() {
+        int offset = 0;
+        for (Choice part : fixed) offset += part.spelling.length();
+        return pinyinBuffer.substring(offset);
+    }
+
+    private String withFixedText(String suffix) {
+        StringBuilder text = new StringBuilder();
+        for (Choice part : fixed) text.append(part.text);
+        return text.append(suffix).toString();
+    }
+
     private void updateComposition() {
+        chooseFirstPending = false;
         InputConnection connection = getCurrentInputConnection();
         if (connection != null) {
             if (pinyinBuffer.length() == 0) connection.commitText("", 1);
-            else connection.setComposingText(pinyinBuffer.toString(), 1);
+            else connection.setComposingText(withFixedText(remainingPinyin()), 1);
         }
         renderCandidates();
     }
 
     private void renderCandidates() {
         if (candidateStrip == null || composingLabel == null) return;
-        String pinyin = pinyinBuffer.toString();
+        String pinyin = remainingPinyin();
         int generation = ++candidateGeneration;
-        currentCandidates = Collections.emptyList();
+        currentCandidates = new Candidates();
         currentCandidatePinyin = "";
-        expandedCandidates = Collections.emptyList();
-        expandedCandidatePinyin = "";
-        expandedCandidatesLoading = false;
         candidateStrip.removeAllViews();
         updateCandidateExpandButton(false);
 
         boolean hasPinyin = !pinyin.isEmpty();
-        String previous = previousWord;
+        String previous = fixed.isEmpty() ? previousWord : fixed.get(fixed.size() - 1).text;
         boolean personal = allowsLearning(getCurrentInputEditorInfo());
         List<String> following = !hasPinyin && !previous.isEmpty() && pinyinDictionary != null
                 ? pinyinDictionary.following(previous, personal) : Collections.emptyList();
@@ -1100,11 +1126,13 @@ public class EmojiInputMethodService extends InputMethodService {
         if (pinyinFloatBar != null) {
             pinyinFloatBar.setVisibility(hasPinyin ? View.VISIBLE : View.GONE);
         }
-        composingLabel.setText(pinyin);
+        composingLabel.setText(withFixedText(pinyin));
 
         if (!hasPinyin) {
             if (!following.isEmpty()) {
-                renderCandidateButtons(following.subList(0, Math.min(CANDIDATE_LIMIT, following.size())));
+                Candidates predictions = new Candidates();
+                predictions.groups.put("", following.subList(0, Math.min(CANDIDATE_LIMIT, following.size())));
+                renderCandidateButtons(predictions);
                 candidateExpandButton.setText("×");
                 candidateExpandButton.setContentDescription("收起联想词");
                 candidateExpandButton.setVisibility(View.VISIBLE);
@@ -1121,28 +1149,36 @@ public class EmojiInputMethodService extends InputMethodService {
             return;
         }
         showCandidateMessage("候选检索中");
+        if (candidateExpanded) showExpandedCandidatePanel();
         dictionaryExecutor.execute(() -> {
             if (destroyed || generation != candidateGeneration) {
                 return;
             }
-            List<String> all = pinyinDictionary.queryAll(pinyin, previous, personal);
-            List<String> candidates = all.subList(0, Math.min(CANDIDATE_LIMIT, all.size()));
+            Candidates candidates = pinyinDictionary.choices(pinyin, previous, personal);
             mainHandler.post(() -> applyCandidateResult(generation, pinyin, candidates));
         });
     }
 
-    private void applyCandidateResult(int generation, String pinyin, List<String> candidates) {
+    private void applyCandidateResult(int generation, String pinyin, Candidates candidates) {
         if (destroyed || generation != candidateGeneration
-                || !textMode || !pinyin.equals(pinyinBuffer.toString())
+                || !textMode || !pinyin.equals(remainingPinyin())
                 || candidateStrip == null) {
             return;
         }
         currentCandidates = candidates;
         currentCandidatePinyin = pinyin;
-        renderCandidateButtons(candidates);
+        if (fixed.isEmpty()) {
+            for (String prefix : candidates.groups.keySet()) {
+                if (prefix.length() < pinyin.length()) {
+                    composingLabel.setText(prefix + "'" + pinyin.substring(prefix.length()));
+                    break;
+                }
+            }
+        }
+        renderCandidateButtons(candidates.subList(0, Math.min(CANDIDATE_LIMIT, candidates.size())));
+        candidateScroll.scrollTo(0, 0);
         updateCandidateExpandButton(!candidates.isEmpty());
         if (candidateExpanded) {
-            loadExpandedCandidates(pinyin);
             showExpandedCandidatePanel();
         }
         if (chooseFirstPending) {
@@ -1155,13 +1191,13 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-    private void renderCandidateButtons(List<String> candidates) {
+    private void renderCandidateButtons(List<Choice> candidates) {
         if (candidateStrip == null) {
             return;
         }
         candidateStrip.removeAllViews();
         for (int index = 0; index < candidates.size(); index++) {
-            String candidate = candidates.get(index);
+            Choice candidate = candidates.get(index);
             boolean following = pinyinBuffer.length() == 0;
             boolean primary = index == 0;
             if (index > 0) {
@@ -1171,7 +1207,7 @@ public class EmojiInputMethodService extends InputMethodService {
                 candidateStrip.addView(sep, new LinearLayout.LayoutParams(
                         Math.max(1, dp(1)), dp(16)));
             }
-            Button button = UiSupport.makeButton(this, candidate, (following ? "联想词" : "选择候选词") + candidate,
+            Button button = UiSupport.makeButton(this, candidate.text, (following ? "联想词" : "选择候选词") + candidate.text,
                     view -> commitCandidate(candidate));
             button.setTextSize(17);
             button.setSingleLine(true);
@@ -1212,12 +1248,9 @@ public class EmojiInputMethodService extends InputMethodService {
     private void setCandidateExpanded(boolean expanded) {
         boolean canExpand = textMode && textPage == 0
                 && !currentCandidates.isEmpty()
-                && pinyinBuffer.toString().equals(currentCandidatePinyin);
+                && remainingPinyin().equals(currentCandidatePinyin);
         candidateExpanded = expanded && canExpand;
         updateCandidateExpandButton(canExpand);
-        if (candidateExpanded) {
-            loadExpandedCandidates(currentCandidatePinyin);
-        }
         if (contentContainer == null) {
             return;
         }
@@ -1227,41 +1260,6 @@ public class EmojiInputMethodService extends InputMethodService {
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
-    }
-
-    private void loadExpandedCandidates(String pinyin) {
-        if (pinyin == null || pinyin.isEmpty() || pinyinDictionary == null
-                || pinyin.equals(expandedCandidatePinyin)) {
-            return;
-        }
-        int generation = candidateGeneration;
-        String previous = previousWord;
-        boolean personal = allowsLearning(getCurrentInputEditorInfo());
-        expandedCandidatePinyin = pinyin;
-        expandedCandidates = Collections.emptyList();
-        expandedCandidatesLoading = true;
-        dictionaryExecutor.execute(() -> {
-            if (destroyed || generation != candidateGeneration) {
-                return;
-            }
-            List<String> candidates = pinyinDictionary.queryAll(pinyin, previous, personal);
-            mainHandler.post(() -> applyExpandedCandidateResult(
-                    generation, pinyin, candidates));
-        });
-    }
-
-    private void applyExpandedCandidateResult(
-            int generation, String pinyin, List<String> candidates) {
-        if (destroyed || generation != candidateGeneration
-                || !textMode || !pinyin.equals(pinyinBuffer.toString())
-                || !pinyin.equals(expandedCandidatePinyin)) {
-            return;
-        }
-        expandedCandidates = candidates;
-        expandedCandidatesLoading = false;
-        if (candidateExpanded) {
-            showExpandedCandidatePanel();
-        }
     }
 
     private void showExpandedCandidatePanel() {
@@ -1277,12 +1275,12 @@ public class EmojiInputMethodService extends InputMethodService {
 
     private void addExpandedBody(LinearLayout container) {
         View body;
-        if (expandedCandidatesLoading || expandedCandidatePinyin.isEmpty()) {
+        if (currentCandidatePinyin.isEmpty()) {
             body = createExpandedCandidateMessage("正在加载全部候选");
-        } else if (expandedCandidates.isEmpty()) {
+        } else if (currentCandidates.isEmpty()) {
             body = createExpandedCandidateMessage("无更多候选");
         } else {
-            List<String> candidates = expandedCandidates;
+            Candidates candidates = currentCandidates;
             GridView grid = new GridView(this);
             grid.setNumColumns(UiSupport.isLandscape(this) ? 6 : 4);
             grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
@@ -1298,7 +1296,7 @@ public class EmojiInputMethodService extends InputMethodService {
                 }
 
                 @Override
-                public String getItem(int position) {
+                public Choice getItem(int position) {
                     return candidates.get(position);
                 }
 
@@ -1321,9 +1319,9 @@ public class EmojiInputMethodService extends InputMethodService {
                         candidateButton.setLayoutParams(new AbsListView.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
                     }
-                    String candidate = getItem(position);
-                    candidateButton.setText(candidate);
-                    candidateButton.setContentDescription("选择候选词" + candidate);
+                    Choice candidate = getItem(position);
+                    candidateButton.setText(candidate.text);
+                    candidateButton.setContentDescription("选择候选词" + candidate.text);
                     candidateButton.setTextColor(primaryTextColor());
                     candidateButton.setBackground(UiSupport.roundedRipple(
                             EmojiInputMethodService.this, letterKeyColor(),
@@ -1333,7 +1331,26 @@ public class EmojiInputMethodService extends InputMethodService {
                     return candidateButton;
                 }
             });
-            body = grid;
+            LinearLayout groups = new LinearLayout(this);
+            if (candidates.groups.size() == 1) {
+                body = grid;
+            } else {
+                int offset = 0;
+                for (Map.Entry<String, List<String>> group : candidates.groups.entrySet()) {
+                    if (group.getValue().isEmpty()) continue;
+                    String spelling = group.getKey();
+                    boolean whole = spelling.equals(currentCandidatePinyin);
+                    int position = offset;
+                    groups.addView(makeToolbarButton(whole ? "整词" : spelling,
+                            whole ? "查看整词候选" : "按音节选字" + spelling, 13, v -> grid.setSelection(position)));
+                    offset += group.getValue().size();
+                }
+                LinearLayout section = new LinearLayout(this);
+                section.setOrientation(LinearLayout.VERTICAL);
+                section.addView(groups, UiSupport.matchWrap());
+                section.addView(grid, new LinearLayout.LayoutParams(-1, 0, 1));
+                body = section;
+            }
         }
         container.addView(body, 0, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -1380,7 +1397,7 @@ public class EmojiInputMethodService extends InputMethodService {
             commitText(" ");
             return;
         }
-        String pinyin = pinyinBuffer.toString();
+        String pinyin = remainingPinyin();
         if (pinyin.equals(currentCandidatePinyin)) {
             if (currentCandidates.isEmpty()) {
                 commitPinyin();
@@ -1393,8 +1410,14 @@ public class EmojiInputMethodService extends InputMethodService {
         }
     }
 
-    private void commitCandidate(String candidate) {
+    private void commitCandidate(Choice choice) {
         String spelling = pinyinBuffer.toString();
+        if (choice.spelling.length() < remainingPinyin().length()) {
+            fixed.add(choice);
+            updateComposition();
+            return;
+        }
+        String candidate = withFixedText(choice.text);
         String lastWord = submitWord(getCurrentInputConnection(), getCurrentInputEditorInfo(), pinyinDictionary,
                 previousWord, spelling, candidate);
         chooseFirstPending = false;
@@ -1410,7 +1433,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (candidateExpanded) {
             setCandidateExpanded(false);
         }
-        pinyinBuffer.setLength(0);
+        resetSpelling();
         renderCandidates();
     }
 
@@ -1446,13 +1469,13 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         InputConnection connection = getCurrentInputConnection();
         if (connection != null) {
-            connection.commitText(pinyinBuffer.toString(), 1);
+            connection.commitText(withFixedText(remainingPinyin()), 1);
         }
         chooseFirstPending = false;
         if (candidateExpanded) {
             setCandidateExpanded(false);
         }
-        pinyinBuffer.setLength(0);
+        resetSpelling();
         renderCandidates();
     }
 
@@ -1490,12 +1513,9 @@ public class EmojiInputMethodService extends InputMethodService {
         if (!restarting) {
             candidateGeneration++;
             chooseFirstPending = false;
-            pinyinBuffer.setLength(0);
-            currentCandidates = Collections.emptyList();
+            resetSpelling();
+            currentCandidates = new Candidates();
             currentCandidatePinyin = "";
-            expandedCandidates = Collections.emptyList();
-            expandedCandidatePinyin = "";
-            expandedCandidatesLoading = false;
             if (candidateExpanded) {
                 setCandidateExpanded(false);
             }
@@ -1507,7 +1527,7 @@ public class EmojiInputMethodService extends InputMethodService {
     public void onFinishInputView(boolean finishingInput) {
         stopRepeatingDelete();
         previousWord = "";
-        pinyinBuffer.setLength(0);
+        resetSpelling();
         chooseFirstPending = false;
         candidateGeneration++;
         super.onFinishInputView(finishingInput);
@@ -1520,7 +1540,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (start == end && (end == composingEnd || (pinyinBuffer.length() == 0 && end == contextEnd))) return;
         if (!previousWord.isEmpty() || pinyinBuffer.length() > 0) {
             previousWord = "";
-            pinyinBuffer.setLength(0);
+            resetSpelling();
             InputConnection connection = getCurrentInputConnection();
             if (connection != null) connection.finishComposingText();
             renderCandidates();

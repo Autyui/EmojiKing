@@ -152,6 +152,31 @@ public class PinyinDictionaryTest {
     }
 
     @Test
+    public void wholeWordsPrecedeCharactersForViableFirstSyllables() {
+        List<PinyinDictionary.Choice> choices = publicDictionary.choices("xier", "", false);
+        assertEquals("希尔", choices.get(0).text);
+        boolean prefixStarted = false;
+        boolean foundXi = false;
+        for (PinyinDictionary.Choice choice : choices) {
+            if (choice.spelling.equals("xier")) {
+                assertFalse(prefixStarted);
+            } else {
+                prefixStarted = true;
+                assertEquals("xi", choice.spelling);
+                if (choice.text.equals("希")) foundXi = true;
+            }
+        }
+        assertTrue(foundXi);
+        HashSet<String> readings = new HashSet<>();
+        for (PinyinDictionary.Choice choice : publicDictionary.choices("xingan", "", false)) {
+            readings.add(choice.spelling);
+        }
+        assertTrue(readings.containsAll(Arrays.asList("xin", "xing")));
+        assertTrue(publicDictionary.choices("nhao", "", false).stream()
+                .anyMatch(c -> c.spelling.equals("n") && c.text.equals("你")));
+    }
+
+    @Test
     public void bundledAssociationEndpointsExistInTheDictionary() throws Exception {
         HashSet<String> words = new HashSet<>();
         for (String row : Files.readAllLines(Paths.get("src/main/assets/pinyin.tsv"))) {

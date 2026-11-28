@@ -57,9 +57,18 @@ public class PinyinKeyboardInstrumentedTest {
             form.addView(other);
             activity.setContentView(form);
             editor.requestFocus();
-            keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
         });
-        find(DELETE);
+        // 测试进程也承载输入法。冷启动时等待系统重新绑定服务后再操作按键。
+        long deadline = SystemClock.uptimeMillis() + 8000;
+        do {
+            device.runOnMainSync(() -> {
+                keyboard().restartInput(editor);
+                keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
+            });
+            SystemClock.sleep(300);
+            if (lookup(DELETE) != null) return;
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("测试输入框未显示 EmojiKing 键盘");
     }
 
     @After public void closeEditor() {
@@ -133,6 +142,62 @@ public class PinyinKeyboardInstrumentedTest {
             keyboard().restartInput(editor);
         });
         SystemClock.sleep(150);
+    }
+
+    @Test public void buildsAndRemembersAWordFromSyllableChoices() throws Exception {
+        type("xier");
+        find("选择候选词希尔");
+        click("展开全部候选词");
+        click("按音节选字xi");
+        click("选择候选词希");
+        expect("希er");
+        click("删除一个拼音字母");
+        expect("xier");
+        click("按音节选字xi");
+        click("选择候选词希");
+        click("选择候选词儿");
+        expect("希儿");
+
+        Context target = device.getTargetContext();
+        PinyinDictionary reopened = PinyinHistoryInstrumentedTest.load(target,
+                target.getSharedPreferences("pinyin_usage", Context.MODE_PRIVATE));
+        assertEquals("希儿", reopened.query("xier", 1).get(0));
+        assertEquals("希尔", reopened.queryAll("xier", "", false).get(0));
+
+        setText("");
+        type("xier");
+        click("选择首个候选或输入空格");
+        expect("希儿");
+
+        inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        setText("");
+        type("xier");
+        find("选择候选词希尔");
+        assertNull(lookup("选择候选词希儿"));
+        click("展开全部候选词");
+        click("按音节选字xi");
+        click("选择候选词希");
+        click("选择候选词耳");
+        expect("希耳");
+        inputMode(InputType.TYPE_CLASS_TEXT, 0);
+        setText("");
+        type("xier");
+        click("选择首个候选或输入空格");
+        expect("希儿");
+
+        inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        type("xier");
+        find("选择候选词希尔");
+        assertNull(lookup("选择候选词希儿"));
+        click("展开全部候选词");
+        click("按音节选字xi");
+        click("选择候选词希");
+        click("选择候选词耳");
+        expect("希儿希耳");
+        inputMode(InputType.TYPE_CLASS_TEXT, 0);
+        type("xier");
+        click("选择首个候选或输入空格");
+        expect("希儿希耳希儿");
     }
 
     @Test public void sentenceNextWordAndEditorBoundaries() {

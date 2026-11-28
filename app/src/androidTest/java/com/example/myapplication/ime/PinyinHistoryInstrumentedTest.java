@@ -53,7 +53,7 @@ public class PinyinHistoryInstrumentedTest {
         }
     }
 
-    private static PinyinDictionary load(Context target, SharedPreferences prefs) throws Exception {
+    static PinyinDictionary load(Context target, SharedPreferences prefs) throws Exception {
         try (Reader reader = new InputStreamReader(target.getAssets().open("pinyin.tsv"), StandardCharsets.UTF_8);
              Reader pairs = new InputStreamReader(target.getAssets().open("pinyin-pairs.tsv"), StandardCharsets.UTF_8)) {
             PinyinDictionary dictionary = PinyinDictionary.read(reader, prefs);
