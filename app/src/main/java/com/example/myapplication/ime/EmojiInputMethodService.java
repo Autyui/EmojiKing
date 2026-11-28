@@ -767,24 +767,15 @@ public class EmojiInputMethodService extends InputMethodService {
             row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, sideSpacerWeight));
         }
         if (withSideControls) {
-            if (englishMode) {
-                int shiftFill = englishUppercase
-                        ? (customBackgroundActive ? 0xb32563eb : UiSupport.selectedColor(this))
-                        : controlKeyColor();
-                int shiftText = englishUppercase
-                        ? (customBackgroundActive ? Color.WHITE : UiSupport.selectedTextColor(this))
-                        : primaryTextColor();
-                addKey(row, "⇧", englishUppercase ? "切换到小写" : "切换到大写",
-                        view -> toggleCase(), 1.5f, 18, shiftFill,
-                        controlKeyShadowColor(), Color.TRANSPARENT, shiftText);
-            } else {
-                Button qMark = addControlKey(row, "？", "输入问号，长按输入感叹号",
-                        view -> commitText("？"), 1.5f, 17);
-                qMark.setOnLongClickListener(view -> {
-                    commitText("！");
-                    return true;
-                });
-            }
+            int shiftFill = englishUppercase
+                    ? (customBackgroundActive ? 0xb32563eb : UiSupport.selectedColor(this))
+                    : controlKeyColor();
+            int shiftText = englishUppercase
+                    ? (customBackgroundActive ? Color.WHITE : UiSupport.selectedTextColor(this))
+                    : primaryTextColor();
+            addKey(row, "⇧", englishUppercase ? "切换到小写" : "切换到大写",
+                    view -> toggleCase(), 1.5f, 18, shiftFill,
+                    controlKeyShadowColor(), Color.TRANSPARENT, shiftText);
         }
         for (int index = 0; index < keys.length(); index++) {
             String baseKey = String.valueOf(keys.charAt(index));
@@ -1045,6 +1036,10 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void toggleCase() {
+        if (!englishMode) {
+            commitPinyin();
+            englishMode = true;
+        }
         englishUppercase = !englishUppercase;
         refreshInputMode();
     }
