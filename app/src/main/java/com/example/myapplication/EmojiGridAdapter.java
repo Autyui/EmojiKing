@@ -104,6 +104,7 @@ public final class EmojiGridAdapter extends BaseAdapter {
         CheckBox checkBox = (CheckBox) cell.getChildAt(1);
         TextView noteBadge = (TextView) cell.getChildAt(2);
         EmojiCatalog.Item item = getItem(position);
+        cell.setTag(item.getId());
         image.setContentDescription(item.getName());
         image.setImageDrawable(null);
         String cacheKey = item.getId() + ":" + item.getRelativePath() + ":" + targetPixels;

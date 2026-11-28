@@ -30,7 +30,7 @@ public class EmojiCatalogJsonCodecTest {
         assertEquals(
                 "item-a",
                 catalog.getPacksForGallery("gallery-a").get(0).getItems().get(0).getId());
-        assertTrue(codec.encode(catalog).contains("\"version\": 2"));
+        assertTrue(codec.encode(catalog).contains("\"version\": 3"));
         assertTrue(codec.encode(catalog).contains("\"packIds\""));
     }
 
@@ -48,7 +48,15 @@ public class EmojiCatalogJsonCodecTest {
 // 方法作用：处理 unknownVersionIsRejected 对应的输入并返回或更新相关结果（unknownVersionIsRejected）。
     @Test
     public void unknownVersionIsRejected() throws Exception {
-        assertInvalid("{\"version\":3,\"galleries\":[]}", "Unsupported catalog version");
+        assertInvalid("{\"version\":4,\"galleries\":[]}", "Unsupported catalog version");
+    }
+
+    @Test public void oldReferencesRetainTheirVisibleOrderOnFirstSave() throws Exception {
+        String body = "{\"version\":2,\"galleries\":[{\"id\":\"g\",\"name\":\"G\",\"sortOrder\":0,"
+                + "\"packIds\":[\"b\",\"a\"]}],\"packs\":[" + pack("b", "B", 8, "") + "," + pack("a", "A", 1, "") + "]}";
+        EmojiCatalog migrated = codec.decode(body);
+        assertEquals("a", codec.decode(codec.encode(migrated)).getPacksForGallery("g").get(0).getId());
+        assertEquals("b", codec.decode(body.replace("\"version\":2", "\"version\":3")).getPacksForGallery("g").get(0).getId());
     }
 
 // 方法作用：处理 versionTwoAllowsOnePackInMultipleGalleries 对应的输入并返回或更新相关结果（versionTwoAllowsOnePackInMultipleGalleries）。

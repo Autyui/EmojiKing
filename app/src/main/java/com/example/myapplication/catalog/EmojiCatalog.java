@@ -6,6 +6,8 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -13,12 +15,13 @@ import java.util.regex.Pattern;
 /** 不可变表情目录，统一保存表情包并维护图库到表情包的引用。 */
 // 类作用：定义 EmojiCatalog，承载所在模块的主要职责。
 public final class EmojiCatalog {
-    public static final int CURRENT_VERSION = 2;
+    public static final int CURRENT_VERSION = 3;
+    public enum Level { GALLERY, PACK, ITEM }
 
     private static final Pattern ID_PATTERN = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,63}");
     private static final Comparator<Gallery> GALLERY_ORDER = (left, right) -> compareOrderAndId(
             left.getSortOrder(), left.getId(), right.getSortOrder(), right.getId());
-    private static final Comparator<Pack> PACK_ORDER = (left, right) -> compareOrderAndId(
+    static final Comparator<Pack> PACK_ORDER = (left, right) -> compareOrderAndId(
             left.getSortOrder(), left.getId(), right.getSortOrder(), right.getId());
     private static final Comparator<Item> ITEM_ORDER = (left, right) -> compareOrderAndId(
             left.getSortOrder(), left.getId(), right.getSortOrder(), right.getId());
@@ -81,7 +84,6 @@ public final class EmojiCatalog {
                 result.add(pack);
             }
         }
-        Collections.sort(result, PACK_ORDER);
         return Collections.unmodifiableList(result);
     }
 
@@ -93,6 +95,49 @@ public final class EmojiCatalog {
             }
         }
         return false;
+    }
+
+    /** 目录快照的备注索引。共享包只访问一次，图片按图库、分类和图片的显示顺序进入索引。 */
+    public static final class NoteIndex {
+        private final Map<String, List<Item>> notes = new HashMap<>();
+
+        public NoteIndex(EmojiCatalog catalog) {
+            Set<String> visited = new HashSet<>();
+            for (Gallery gallery : catalog.galleries) {
+                for (String id : gallery.packIds) {
+                    if (!visited.add(id)) continue;
+                    for (Item item : catalog.getPack(id).items) {
+                        if (item.note.isEmpty()) continue;
+                        String note = item.note.toLowerCase(Locale.ROOT);
+                        Set<String> keys = new HashSet<>();
+                        keys.add(note);
+                        Collections.addAll(keys, note.split("[\\s,，、;；#]+"));
+                        for (String key : keys) {
+                            if (key.isEmpty()) continue;
+                            List<Item> matches = notes.get(key);
+                            if (matches == null) {
+                                matches = new ArrayList<>();
+                                notes.put(key, matches);
+                            }
+                            matches.add(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        public List<Item> match(String fixed, List<String> words, int limit) {
+            Set<Item> result = new LinkedHashSet<>();
+            for (String word : words) {
+                List<Item> matches = notes.get((fixed + word).toLowerCase(Locale.ROOT));
+                if (matches == null) continue;
+                for (Item item : matches) {
+                    result.add(item);
+                    if (result.size() == limit) return new ArrayList<>(result);
+                }
+            }
+            return new ArrayList<>(result);
+        }
     }
 
 // 方法作用：校验前置条件并在不满足时报告明确错误（validateAndIndex）。

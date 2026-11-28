@@ -17,6 +17,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.util.Log;
 import android.view.Gravity;
+import android.view.DragEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
@@ -153,7 +154,7 @@ public class MainActivity extends AppCompatActivity {
         page.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
-        // 图库横向切换条（长按或双击可重命名/删除）。
+        // 图库与分类标签支持拖动排序和双击管理。
         HorizontalScrollView galleryScroll = new HorizontalScrollView(this);
         galleryScroll.setHorizontalScrollBarEnabled(false);
         galleryScroll.setBackgroundColor(UiSupport.toolbarColor(this));
@@ -162,10 +163,10 @@ public class MainActivity extends AppCompatActivity {
         galleryStrip.setGravity(Gravity.CENTER_VERTICAL);
         galleryStrip.setPadding(dp(12), dp(2), dp(12), dp(6));
         galleryScroll.addView(galleryStrip, UiSupport.wrapMatch());
+        enableSorting(galleryScroll, galleryStrip, EmojiCatalog.Level.GALLERY);
         page.addView(galleryScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
 
-        // 当前图库下的表情包胶囊条（长按或双击可管理）。
         HorizontalScrollView packScroll = new HorizontalScrollView(this);
         packScroll.setHorizontalScrollBarEnabled(false);
         packScroll.setBackgroundColor(UiSupport.toolbarColor(this));
@@ -174,6 +175,7 @@ public class MainActivity extends AppCompatActivity {
         packStrip.setGravity(Gravity.CENTER_VERTICAL);
         packStrip.setPadding(dp(12), dp(2), dp(12), dp(8));
         packScroll.addView(packStrip, UiSupport.wrapMatch());
+        enableSorting(packScroll, packStrip, EmojiCatalog.Level.PACK);
         page.addView(packScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
 
@@ -191,6 +193,9 @@ public class MainActivity extends AppCompatActivity {
         emojiGrid.setClipToPadding(false);
         gridAdapter = new EmojiGridAdapter(this, 96, 76);
         emojiGrid.setAdapter(gridAdapter);
+        enableSorting(emojiGrid, emojiGrid, EmojiCatalog.Level.ITEM);
+        emojiGrid.setOnItemLongClickListener((parent, view, position, id) ->
+                startSorting(view, EmojiCatalog.Level.ITEM, gridAdapter.getItem(position).getId()));
         emojiGrid.setOnItemClickListener((parent, view, position, id) -> {
             EmojiCatalog.Item item = gridAdapter.getItem(position);
             if (batchDeleteMode) {
@@ -267,7 +272,7 @@ public class MainActivity extends AppCompatActivity {
         bottomDock.addView(status, statusParams);
 
         Button addImages = UiSupport.makeButton(
-                this, "+ 导入图片", "向当前表情包添加图片", view -> showImportSheet());
+                this, "+ 导入图片", "向当前表情包添加图片", view -> showImageSources(false));
         addImages.setTextSize(14);
         addImages.setTypeface(null, Typeface.BOLD);
         addImages.setTextColor(Color.WHITE);
@@ -377,12 +382,10 @@ public class MainActivity extends AppCompatActivity {
             Button button = UiSupport.makeButton(
                     this,
                     gallery.getName(),
-                    "选择图库" + gallery.getName() + "，长按可管理",
+                    "选择图库" + gallery.getName() + "，长按拖动，双击管理",
                     view -> handleGalleryTap(gallery));
-            button.setOnLongClickListener(view -> {
-                showGalleryMenu(gallery);
-                return true;
-            });
+            button.setTag(gallery.getId());
+            button.setOnLongClickListener(view -> startSorting(view, EmojiCatalog.Level.GALLERY, gallery.getId()));
             button.setSingleLine(true);
             button.setEllipsize(TextUtils.TruncateAt.END);
             button.setTextSize(12);
@@ -419,12 +422,10 @@ public class MainActivity extends AppCompatActivity {
             Button button = UiSupport.makeButton(
                     this,
                     pack.getName() + " · " + pack.getItems().size(),
-                    "选择表情包" + pack.getName() + "，长按可管理",
+                    "选择表情包" + pack.getName() + "，长按拖动，双击管理",
                     view -> handlePackTap(pack));
-            button.setOnLongClickListener(view -> {
-                showPackMenu(pack);
-                return true;
-            });
+            button.setTag(pack.getId());
+            button.setOnLongClickListener(view -> startSorting(view, EmojiCatalog.Level.PACK, pack.getId()));
             button.setSingleLine(true);
             button.setEllipsize(TextUtils.TruncateAt.END);
             button.setTextSize(12);
@@ -458,7 +459,7 @@ public class MainActivity extends AppCompatActivity {
             updateBatchDeleteBar();
             emptyState.setText("当前图库没有表情包\n点击上方“+ 表情包”添加");
             headerSummary.setText(getString(R.string.catalog_empty_status, selectedGalleryName()));
-            status.setText("长按图库可重命名或删除");
+            status.setText("长按拖动排序，双击标签管理");
             return;
         }
         gridAdapter.setItems(pack.getItems());
@@ -473,7 +474,98 @@ public class MainActivity extends AppCompatActivity {
                 pack.getName(),
                 pack.getItems().size());
         headerSummary.setText(summary);
-        status.setText(pack.getName() + " · " + pack.getItems().size() + " 张（长按标签可管理）");
+        status.setText("长按拖动排序，双击标签管理");
+    }
+
+    private static final class SortMove {
+        final EmojiCatalog.Level level;
+        final String parentId, itemId;
+
+        SortMove(EmojiCatalog.Level level, String parentId, String itemId) {
+            this.level = level;
+            this.parentId = parentId;
+            this.itemId = itemId;
+        }
+    }
+
+    private boolean startSorting(View source, EmojiCatalog.Level level, String id) {
+        if (batchDeleteMode || importBusy) return false;
+        String parent = level == EmojiCatalog.Level.PACK ? selectedGalleryId : selectedPackId;
+        SortMove move = new SortMove(level, parent, id);
+        return source.startDrag(null, new View.DragShadowBuilder(source), move, 0);
+    }
+
+    private void enableSorting(View viewport, ViewGroup entries, EmojiCatalog.Level level) {
+        class DropTarget implements View.OnDragListener, Runnable {
+            final boolean grid = level == EmojiCatalog.Level.ITEM;
+            int x, y, step;
+            View hovered;
+
+            View target() {
+                int column = x + (grid ? 0 : viewport.getScrollX());
+                for (int i = 0; i < entries.getChildCount(); i++) {
+                    View child = entries.getChildAt(i);
+                    if (child.getTag() != null && column >= child.getLeft() && column < child.getRight()
+                            && (!grid || y >= child.getTop() && y < child.getBottom())) return child;
+                }
+                return null;
+            }
+
+            void highlight(View next) {
+                if (hovered != null) hovered.setAlpha(1f);
+                hovered = next;
+                if (next != null) next.setAlpha(0.6f);
+            }
+
+            @Override public void run() {
+                if (grid) emojiGrid.scrollListBy(step);
+                else viewport.scrollBy(step, 0);
+                highlight(target());
+                viewport.postOnAnimation(this);
+            }
+
+            @Override public boolean onDrag(View view, DragEvent event) {
+                if (!(event.getLocalState() instanceof SortMove)) return false;
+                SortMove move = (SortMove) event.getLocalState();
+                if (move.level != level) return false;
+                switch (event.getAction()) {
+                    case DragEvent.ACTION_DRAG_LOCATION:
+                        x = (int) event.getX();
+                        y = (int) event.getY();
+                        highlight(target());
+                        int pos = grid ? y : x;
+                        int size = grid ? view.getHeight() : view.getWidth();
+                        int speed = pos < dp(24) ? -dp(5) : pos > size - dp(24) ? dp(5) : 0;
+                        if (step != speed) {
+                            viewport.removeCallbacks(this);
+                            step = speed;
+                            if (step != 0) viewport.postOnAnimation(this);
+                        }
+                        break;
+                    case DragEvent.ACTION_DROP:
+                        x = (int) event.getX();
+                        y = (int) event.getY();
+                        View result = target();
+                        if (result != null && !move.itemId.equals(result.getTag())) {
+                            try {
+                                EmojiFileStore.reorder(MainActivity.this, level, move.parentId, move.itemId, (String) result.getTag());
+                                reloadCatalog(selectedGalleryId, selectedPackId);
+                            } catch (Exception e) {
+                                operationFailed(UiSupport.TAG_CATALOG, "reorder", "排序保存失败", e);
+                            }
+                        }
+                        break;
+                    case DragEvent.ACTION_DRAG_EXITED:
+                    case DragEvent.ACTION_DRAG_ENDED:
+                        step = 0;
+                        viewport.removeCallbacks(this);
+                        highlight(null);
+                        break;
+                }
+                return true;
+            }
+        }
+        viewport.setOnDragListener(new DropTarget());
     }
 
     private void toggleBatchDeleteAction() {
@@ -964,12 +1056,13 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-    private void showImportSheet() {
+    private void showImageSources(boolean background) {
         EmojiCatalog.Pack pack = selectedPack();
-        if (pack == null) {
+        if (!background && pack == null) {
             UiSupport.toast(this, "请先添加并选择一个表情包");
             return;
         }
+        String packId = background ? null : pack.getId();
         BottomSheetDialog sheet = new BottomSheetDialog(this);
         ScrollView scroll = new ScrollView(this);
         LinearLayout panel = new LinearLayout(this);
@@ -983,33 +1076,33 @@ public class MainActivity extends AppCompatActivity {
         handleParams.gravity = Gravity.CENTER_HORIZONTAL;
         handleParams.bottomMargin = dp(14);
         panel.addView(handle, handleParams);
-        TextView title = UiSupport.makeLabel(this, "添加图片", 22, UiSupport.primaryTextColor(this), Gravity.START);
+        TextView title = UiSupport.makeLabel(this, background ? "选择键盘背景" : "添加图片", 22, UiSupport.primaryTextColor(this), Gravity.START);
         title.setTypeface(null, Typeface.BOLD);
         panel.addView(title);
-        TextView destination = UiSupport.makeLabel(this, "添加到 · " + pack.getName(), 14,
+        TextView destination = UiSupport.makeLabel(this, background ? "选择一张图片作为键盘背景" : "添加到 · " + pack.getName(), 14,
                 UiSupport.secondaryTextColor(this), Gravity.START);
         destination.setSingleLine();
         destination.setEllipsize(TextUtils.TruncateAt.END);
         destination.setPadding(0, dp(3), 0, dp(14));
         panel.addView(destination);
 
-        addSourceRow(panel, sheet, "手机相册", "按照片或相册多选", android.R.drawable.ic_menu_gallery,
-                true, () -> openAlbum(pack.getId()));
+        addSourceRow(panel, sheet, "手机相册", background ? "按照片或相册选择" : "按照片或相册多选", android.R.drawable.ic_menu_gallery,
+                true, () -> openAlbum(packId));
         TextView locations = UiSupport.makeLabel(this, "常用位置", 13, UiSupport.secondaryTextColor(this), Gravity.START);
         locations.setPadding(dp(4), dp(16), 0, dp(3));
         panel.addView(locations);
         addSourceRow(panel, sheet, "QQ 图片", "Pictures/QQ", android.R.drawable.ic_menu_gallery,
-                false, () -> openDocuments(pack.getId(), "Pictures/QQ"));
+                false, () -> openDocuments(packId, "Pictures/QQ"));
         addSourceRow(panel, sheet, "相机照片", "DCIM/Camera", android.R.drawable.ic_menu_camera,
-                false, () -> openDocuments(pack.getId(), "DCIM/Camera"));
+                false, () -> openDocuments(packId, "DCIM/Camera"));
         panel.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(-1, dp(1)));
         LinearLayout actions = new LinearLayout(this);
         actions.setPadding(0, dp(10), 0, 0);
-        for (String action : new String[]{"浏览文件", "导入整个文件夹"}) {
+        for (String action : background ? new String[]{"浏览文件"} : new String[]{"浏览文件", "导入整个文件夹"}) {
             Button button = headerChip(action, action, view -> {
                 sheet.dismiss();
-                if (action.equals("浏览文件")) openDocuments(pack.getId(), null);
-                else launchImport(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_DIRECTORY, pack.getId());
+                if (action.equals("浏览文件")) openDocuments(packId, null);
+                else launchImport(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQUEST_PICK_DIRECTORY, packId);
             });
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(46), 1);
             if (actions.getChildCount() > 0) params.leftMargin = dp(10);
@@ -1052,29 +1145,30 @@ public class MainActivity extends AppCompatActivity {
     private void openAlbum(String packId) {
         // 新版及回移的系统照片选择器都通过这个公开 action 提供逐项读授权。
         Intent photos = new Intent("android.provider.action.PICK_IMAGES").setType("image/*");
-        photos.putExtra("android.provider.extra.PICK_IMAGES_MAX", 20);
+        int request = packId == null ? REQUEST_PICK_KEYBOARD_BACKGROUND : REQUEST_PICK_IMAGES;
+        if (packId != null) photos.putExtra("android.provider.extra.PICK_IMAGES_MAX", 20);
         pendingImportPackId = packId;
         try {
-            startActivityForResult(photos, REQUEST_PICK_IMAGES);
+            startActivityForResult(photos, request);
         } catch (ActivityNotFoundException unavailable) {
             Intent gallery = new Intent(Intent.ACTION_GET_CONTENT).setType("image/*");
             gallery.addCategory(Intent.CATEGORY_OPENABLE);
-            gallery.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            launchImport(gallery, REQUEST_PICK_IMAGES, packId);
+            gallery.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, packId != null);
+            launchImport(gallery, request, packId);
         }
     }
 
     private void openDocuments(String packId, @Nullable String relativePath) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*");
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, packId != null);
         if (relativePath != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(
                     "com.android.externalstorage.documents", "primary:" + relativePath));
         } else if (relativePath != null) {
             UiSupport.toast(this, "请选择 " + relativePath);
         }
-        launchImport(intent, REQUEST_PICK_IMAGES, packId);
+        launchImport(intent, packId == null ? REQUEST_PICK_KEYBOARD_BACKGROUND : REQUEST_PICK_IMAGES, packId);
     }
 
     private void launchImport(Intent intent, int request, String packId) {
@@ -1085,13 +1179,6 @@ public class MainActivity extends AppCompatActivity {
             pendingImportPackId = null;
             UiSupport.toast(this, "未找到可用的系统选择器");
         }
-    }
-
-    private void openKeyboardBackgroundPicker() {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("image/*");
-        startActivityForResult(intent, REQUEST_PICK_KEYBOARD_BACKGROUND);
     }
 
     private void saveKeyboardBackground(Uri source) {
@@ -1232,11 +1319,11 @@ public class MainActivity extends AppCompatActivity {
                         "云端"
                 }, (dialog, which) -> {
                     if (which == 0) {
-                        openKeyboardBackgroundPicker();
+                        showImageSources(true);
                     } else if (which == 1) {
                         clearKeyboardBackground();
                     } else if (which == 2) {
-                        showImportSheet();
+                        showImageSources(false);
                     } else if (which == 3) {
                         startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
                     } else if (which == 4) {

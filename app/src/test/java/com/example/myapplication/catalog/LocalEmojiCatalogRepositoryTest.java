@@ -17,6 +17,37 @@ import static org.junit.Assert.fail;
 
 // 类作用：定义 LocalEmojiCatalogRepositoryTest，承载所在模块的主要职责。
 public class LocalEmojiCatalogRepositoryTest {
+    @Test public void reorderPersistsPerGalleryAndNoteIndexFollowsSharedItems() throws Exception {
+        File root = temporaryFolder.newFolder();
+        LocalEmojiCatalogRepository repo = new LocalEmojiCatalogRepository(root);
+        repo.loadDefaultEmoji(createFile("original.png", new byte[]{1}), "image/png");
+        String first = LocalEmojiCatalogRepository.DEFAULT_GALLERY_ID;
+        String second = repo.createGallery("第二图库").getId();
+        java.util.List<EmojiCatalog.Pack> packs = repo.createPacks(java.util.Arrays.asList(first, second),
+                java.util.Arrays.asList("甲", "乙"));
+        String a = packs.get(0).getId(), b = packs.get(1).getId();
+        String one = repo.importEmoji(a, createFile("one.png", new byte[]{2}), "一", "image/png").getEmoji().getItem().getId();
+        String two = repo.importEmoji(a, createFile("two.png", new byte[]{3}), "二", "image/png").getEmoji().getItem().getId();
+        repo.updateItemNote(one, "可爱");
+        repo.updateItemNote(two, "开心，可爱");
+        repo.reorder(EmojiCatalog.Level.GALLERY, null, second, first);
+        repo.reorder(EmojiCatalog.Level.PACK, first, b, a);
+        repo.reorder(EmojiCatalog.Level.ITEM, a, two, one);
+        EmojiCatalog catalog = new LocalEmojiCatalogRepository(root).loadCatalog();
+        assertEquals(second, catalog.getGalleries().get(0).getId());
+        assertEquals(b, catalog.getPacksForGallery(first).get(1).getId());
+        assertEquals(a, catalog.getPacksForGallery(second).get(0).getId());
+        assertEquals(two, catalog.getPack(a).getItems().get(0).getId());
+        assertTrue(repo.getStoredEmoji(one).getFile().isFile());
+        java.util.List<String> words = java.util.Arrays.asList("可爱", "开心");
+        java.util.List<EmojiCatalog.Item> matches = new EmojiCatalog.NoteIndex(catalog).match("", words, 15);
+        assertEquals(2, matches.size());
+        assertEquals(two, matches.get(0).getId());
+        repo.updateItemNote(one, "哈哈");
+        assertEquals(1, new EmojiCatalog.NoteIndex(repo.loadCatalog()).match("可", java.util.Arrays.asList("爱"), 15).size());
+        repo.deleteItem(two);
+        assertTrue(new EmojiCatalog.NoteIndex(repo.loadCatalog()).match("", words, 15).isEmpty());
+    }
     @Rule
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 

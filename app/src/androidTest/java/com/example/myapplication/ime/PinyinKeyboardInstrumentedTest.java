@@ -24,6 +24,9 @@ import android.widget.LinearLayout;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.example.myapplication.MainActivity;
+import com.example.myapplication.EmojiFileStore;
+import com.example.myapplication.RichContentEditText;
+import com.example.myapplication.catalog.EmojiCatalog;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Assume;
@@ -142,6 +145,75 @@ public class PinyinKeyboardInstrumentedTest {
             keyboard().restartInput(editor);
         });
         SystemClock.sleep(150);
+    }
+
+    @Test public void notePicturesSendOnceAndYieldToTheHostAfterTextCommit() throws Exception {
+        Context context = device.getTargetContext();
+        EmojiCatalog catalog = EmojiFileStore.getCatalog(context);
+        EmojiCatalog.Item item = catalog.getPacks().get(0).getItems().get(0);
+        int[] received = {0};
+        android.content.SharedPreferences prefs = context.getSharedPreferences("ime-sticker-apps", 0);
+        boolean wasEnabled = prefs.getBoolean(context.getPackageName(), true);
+        try {
+            prefs.edit().putBoolean(context.getPackageName(), true).commit();
+            EmojiFileStore.updateItemNote(context, item.getId(), "可爱");
+            device.runOnMainSync(() -> {
+                RichContentEditText rich = new RichContentEditText(activity);
+                rich.setListener(new RichContentEditText.Listener() {
+                    @Override public void onImageReceived(android.graphics.Bitmap image, String mime) { received[0]++; }
+                    @Override public void onImageRejected(String reason) { fail(reason); }
+                });
+                activity.setContentView(rich);
+                editor = rich;
+                rich.requestFocus();
+                keyboard().showSoftInput(rich, InputMethodManager.SHOW_IMPLICIT);
+            });
+            type("keai");
+            find("备注表情候选");
+            click("选择候选词可爱");
+            expect("可爱");
+            assertNull(lookup("备注表情候选"));
+            assertEquals(0, received[0]);
+            type("keai");
+            find("选择候选词可爱");
+            ui.waitForIdle(250, 3000);
+            Rect pic = new Rect();
+            find(item.getName()).getBoundsInScreen(pic);
+            long now = SystemClock.uptimeMillis();
+            touch(now, MotionEvent.ACTION_DOWN, pic);
+            touch(now, MotionEvent.ACTION_UP, pic);
+            device.waitForIdleSync();
+            expect("可爱");
+            device.runOnMainSync(() -> assertEquals(1, received[0]));
+            assertNull(lookup("备注表情候选"));
+
+            click("切换到表情图库");
+            click("关闭本应用打字荐图");
+            click("返回文字键盘");
+            type("keai");
+            find("选择候选词可爱");
+            assertNull(lookup("备注表情候选"));
+            click("清空拼音");
+            click("切换到表情图库");
+            click("开启本应用打字荐图");
+            click("返回文字键盘");
+            type("keai");
+            find("备注表情候选");
+            click("清空拼音");
+            assertNull(lookup("备注表情候选"));
+            inputMode(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 0);
+            type("keai");
+            find("选择候选词可爱");
+            assertNull(lookup("备注表情候选"));
+            click("清空拼音");
+            inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            type("keai");
+            find("选择候选词可爱");
+            assertNull(lookup("备注表情候选"));
+        } finally {
+            EmojiFileStore.updateItemNote(context, item.getId(), item.getNote());
+            prefs.edit().putBoolean(context.getPackageName(), wasEnabled).commit();
+        }
     }
 
     @Test public void buildsAndRemembersAWordFromSyllableChoices() throws Exception {

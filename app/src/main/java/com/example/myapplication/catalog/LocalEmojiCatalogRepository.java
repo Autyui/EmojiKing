@@ -151,6 +151,49 @@ public final class LocalEmojiCatalogRepository {
         writeCatalog(EmojiCatalogEditor.renameGallery(current, galleryId, name));
     }
 
+    /** 将来源移到目标原来的位置；按 ID 在最新清单上完成一次写入。 */
+    public synchronized void reorder(EmojiCatalog.Level level, String parentId, String fromId, String toId)
+            throws IOException {
+        if (fromId.equals(toId)) return;
+        EmojiCatalog current = requireCatalog();
+        List<EmojiCatalog.Gallery> galleries = new ArrayList<>(current.getGalleries());
+        List<EmojiCatalog.Pack> packs = new ArrayList<>(current.getPacks());
+        switch (level) {
+            case GALLERY:
+                move(galleries, requireGallery(current, fromId), requireGallery(current, toId));
+                for (int i = 0; i < galleries.size(); i++) {
+                    EmojiCatalog.Gallery g = galleries.get(i);
+                    galleries.set(i, new EmojiCatalog.Gallery(g.getId(), g.getName(), i, g.getPackIds()));
+                }
+                break;
+            case PACK:
+                EmojiCatalog.Gallery gallery = requireGallery(current, parentId);
+                List<String> ids = new ArrayList<>(gallery.getPackIds());
+                move(ids, fromId, toId);
+                galleries.set(galleries.indexOf(gallery), new EmojiCatalog.Gallery(
+                        parentId, gallery.getName(), gallery.getSortOrder(), ids));
+                break;
+            case ITEM:
+                EmojiCatalog.Pack pack = requirePack(current, parentId);
+                List<EmojiCatalog.Item> items = new ArrayList<>(pack.getItems());
+                move(items, requireItem(current, fromId), requireItem(current, toId));
+                for (int i = 0; i < items.size(); i++) {
+                    EmojiCatalog.Item item = items.get(i);
+                    items.set(i, new EmojiCatalog.Item(item.getId(), item.getName(), item.getNote(),
+                            item.getMimeType(), item.getRelativePath(), i));
+                }
+                packs.set(packs.indexOf(pack), new EmojiCatalog.Pack(parentId, pack.getName(), pack.getSortOrder(), items));
+                break;
+        }
+        writeCatalog(new EmojiCatalog(current.getVersion(), galleries, packs));
+    }
+
+    private static <T> void move(List<T> list, T from, T to) throws IOException {
+        int index = list.indexOf(to);
+        if (index < 0 || !list.remove(from)) throw new IOException("排序对象已不在当前列表");
+        list.add(index, from);
+    }
+
 // 方法作用：删除目标数据并清理相关引用或临时文件（deleteGallery）。
     public synchronized void deleteGallery(String galleryId) throws IOException {
         EmojiCatalog current = requireCatalog();

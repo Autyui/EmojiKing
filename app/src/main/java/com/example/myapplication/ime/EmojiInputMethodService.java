@@ -92,6 +92,11 @@ public class EmojiInputMethodService extends InputMethodService {
     private LinearLayout galleryRail;
     private LinearLayout packStrip;
     private EmojiGridAdapter gridAdapter;
+    private EmojiCatalog.NoteIndex noteIndex;
+    private HorizontalScrollView stickerStrip;
+    private GridView stickerGrid;
+    private EmojiGridAdapter stickerAdapter;
+    private Button stickerToggle;
     private TextView emptyState;
     private TextView compatibilityStatus;
     private EmojiCatalog catalog;
@@ -217,6 +222,23 @@ public class EmojiInputMethodService extends InputMethodService {
         outerColumn.addView(pinyinFloatBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(PINYIN_FLOAT_DP)));
 
+        stickerStrip = new HorizontalScrollView(this);
+        stickerStrip.setHorizontalScrollBarEnabled(false);
+        stickerStrip.setBackgroundColor(UiSupport.toolbarColor(this));
+        stickerStrip.setVisibility(View.GONE);
+        stickerGrid = new GridView(this);
+        stickerGrid.setContentDescription("备注表情候选");
+        if (stickerAdapter != null) stickerAdapter.release();
+        stickerAdapter = new EmojiGridAdapter(this, 48, 44);
+        stickerGrid.setAdapter(stickerAdapter);
+        stickerGrid.setOnItemClickListener((parent, view, position, id) -> {
+            EmojiCatalog.Item item = stickerAdapter.getItem(position);
+            clearComposition();
+            sendEmoji(item);
+        });
+        stickerStrip.addView(stickerGrid, new FrameLayout.LayoutParams(dp(52), dp(48)));
+        outerColumn.addView(stickerStrip, new LinearLayout.LayoutParams(-1, dp(48)));
+
         keyboardSurface = new LinearLayout(this);
         keyboardSurface.setOrientation(LinearLayout.VERTICAL);
 
@@ -253,6 +275,7 @@ public class EmojiInputMethodService extends InputMethodService {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(height), Gravity.BOTTOM));
 
         candidateGeneration++;
+        stickerStrip.setVisibility(View.GONE);
         chooseFirstPending = false;
         candidateExpanded = false;
         currentCandidates = new Candidates();
@@ -274,6 +297,7 @@ public class EmojiInputMethodService extends InputMethodService {
             if (emojiPanelView == null) {
                 emojiPanelView = createEmojiPanel();
             }
+            updateStickerToggle();
             contentContainer.addView(emojiPanelView, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -548,6 +572,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (gridAdapter != null) {
             gridAdapter.release();
         }
+        if (stickerAdapter != null) stickerAdapter.release();
         if (keyboardBackground != null) {
             keyboardBackground.setImageDrawable(null);
         }
@@ -649,6 +674,15 @@ public class EmojiInputMethodService extends InputMethodService {
         statusParams.rightMargin = dp(8);
         footer.addView(compatibilityStatus, statusParams);
 
+        stickerToggle = makeToolbarButton("", "本应用打字荐图", 12, v -> {
+            EditorInfo editor = getCurrentInputEditorInfo();
+            if (editor == null || TextUtils.isEmpty(editor.packageName)) return;
+            getSharedPreferences("ime-sticker-apps", MODE_PRIVATE).edit()
+                    .putBoolean(editor.packageName, !stickersEnabled(editor)).apply();
+            updateStickerToggle();
+        });
+        footer.addView(stickerToggle, new LinearLayout.LayoutParams(-2, dp(36)));
+
         Button share = UiSupport.makeButton(this, "分享", "手动分享所选表情",
                 view -> shareSelectedManually());
         share.setTextSize(12);
@@ -662,7 +696,8 @@ public class EmojiInputMethodService extends InputMethodService {
         panel.addView(footer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(42)));
 
-        reloadCatalogAsync();
+        if (catalog != null) renderCatalog();
+        else reloadCatalogAsync();
         return root;
     }
 
@@ -1103,6 +1138,7 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void renderCandidates() {
+        if (stickerStrip != null) stickerStrip.setVisibility(View.GONE);
         if (candidateStrip == null || composingLabel == null) return;
         String pinyin = remainingPinyin();
         int generation = ++candidateGeneration;
@@ -1176,6 +1212,7 @@ public class EmojiInputMethodService extends InputMethodService {
             }
         }
         renderCandidateButtons(candidates.subList(0, Math.min(CANDIDATE_LIMIT, candidates.size())));
+        showStickerCandidates();
         candidateScroll.scrollTo(0, 0);
         updateCandidateExpandButton(!candidates.isEmpty());
         if (candidateExpanded) {
@@ -1189,6 +1226,37 @@ public class EmojiInputMethodService extends InputMethodService {
                 commitCandidate(candidates.get(0));
             }
         }
+    }
+
+    private void showStickerCandidates() {
+        if (stickerStrip == null) return;
+        stickerStrip.setVisibility(View.GONE);
+        EditorInfo editor = getCurrentInputEditorInfo();
+        if (noteIndex == null || !textMode || textPage != 0 || currentCandidatePinyin.isEmpty()
+                || !currentCandidatePinyin.equals(remainingPinyin()) || !allowsLearning(editor)
+                || !stickersEnabled(editor)) return;
+        List<String> words = currentCandidates.groups.get(currentCandidatePinyin);
+        List<EmojiCatalog.Item> items = noteIndex.match(withFixedText(""),
+                words.subList(0, Math.min(words.size(), CANDIDATE_LIMIT)), CANDIDATE_LIMIT);
+        if (items.isEmpty()) return;
+        stickerGrid.setNumColumns(items.size());
+        stickerGrid.setLayoutParams(new FrameLayout.LayoutParams(dp(52) * items.size(), dp(48)));
+        stickerAdapter.setItems(items);
+        stickerStrip.scrollTo(0, 0);
+        stickerStrip.setVisibility(View.VISIBLE);
+    }
+
+    private boolean stickersEnabled(EditorInfo editor) {
+        return editor != null && !TextUtils.isEmpty(editor.packageName)
+                && getSharedPreferences("ime-sticker-apps", MODE_PRIVATE).getBoolean(editor.packageName, true);
+    }
+
+    private void updateStickerToggle() {
+        EditorInfo editor = getCurrentInputEditorInfo();
+        boolean enabled = stickersEnabled(editor);
+        stickerToggle.setText(enabled ? "本应用荐图：开" : "本应用荐图：关");
+        stickerToggle.setContentDescription(enabled ? "关闭本应用打字荐图" : "开启本应用打字荐图");
+        stickerToggle.setEnabled(editor != null && !TextUtils.isEmpty(editor.packageName));
     }
 
     private void renderCandidateButtons(List<Choice> candidates) {
@@ -1557,17 +1625,17 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void reloadCatalogAsync() {
-        if (galleryRail == null || packStrip == null || gridAdapter == null) {
-            return;
-        }
         int generation = ++catalogGeneration;
-        emptyState.setText("正在加载表情库");
+        noteIndex = null;
+        if (stickerStrip != null) stickerStrip.setVisibility(View.GONE);
+        if (emptyState != null) emptyState.setText("正在加载表情库");
         catalogExecutor.execute(() -> {
             try {
                 EmojiCatalog loaded = EmojiFileStore.getCatalog(this);
                 EmojiSelectionStore.Selection selection =
                         EmojiSelectionStore.resolve(this, loaded);
-                mainHandler.post(() -> applyCatalogResult(generation, loaded, selection));
+                EmojiCatalog.NoteIndex index = new EmojiCatalog.NoteIndex(loaded);
+                mainHandler.post(() -> applyCatalogResult(generation, loaded, selection, index));
             } catch (Exception exception) {
                 UiSupport.logFailure(Log.ERROR, UiSupport.TAG_CATALOG, "imeReloadCatalog", exception, null);
                 mainHandler.post(() -> applyCatalogFailure(generation));
@@ -1578,16 +1646,19 @@ public class EmojiInputMethodService extends InputMethodService {
     private void applyCatalogResult(
             int generation,
             EmojiCatalog loaded,
-            EmojiSelectionStore.Selection selection) {
+            EmojiSelectionStore.Selection selection,
+            EmojiCatalog.NoteIndex index) {
         if (destroyed || generation != catalogGeneration) {
             return;
         }
         catalog = loaded;
+        noteIndex = index;
         selectedGalleryId = selection.getGallery() == null
                 ? null : selection.getGallery().getId();
         selectedPackId = selection.getPack() == null ? null : selection.getPack().getId();
         selectedItemId = firstItemId(selection.getPack());
-        renderCatalog();
+        if (gridAdapter != null) renderCatalog();
+        showStickerCandidates();
     }
 
     private void applyCatalogFailure(int generation) {
@@ -1595,9 +1666,12 @@ public class EmojiInputMethodService extends InputMethodService {
             return;
         }
         catalog = null;
+        noteIndex = null;
+        showStickerCandidates();
         selectedGalleryId = null;
         selectedPackId = null;
         selectedItemId = null;
+        if (gridAdapter == null) return;
         galleryRail.removeAllViews();
         packStrip.removeAllViews();
         gridAdapter.setItems(Collections.emptyList());

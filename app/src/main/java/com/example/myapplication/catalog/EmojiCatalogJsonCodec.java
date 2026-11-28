@@ -11,6 +11,7 @@ import com.google.gson.JsonPrimitive;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 
@@ -24,13 +25,18 @@ final class EmojiCatalogJsonCodec {
         try {
             JsonObject root = requireObject(JsonParser.parseString(json), "catalog");
             int version = requireInt(root, "version");
-            if (version == 1) {
-                return decodeVersionOne(root);
-            }
-            if (version != EmojiCatalog.CURRENT_VERSION) {
+            if (version < 1 || version > EmojiCatalog.CURRENT_VERSION) {
                 throw new IllegalArgumentException("Unsupported catalog version: " + version);
             }
-            return decodeVersionTwo(root);
+            EmojiCatalog catalog = version == 1 ? decodeVersionOne(root) : decodeReferencedPacks(root);
+            if (version == EmojiCatalog.CURRENT_VERSION) return catalog;
+            List<EmojiCatalog.Gallery> galleries = new ArrayList<>();
+            for (EmojiCatalog.Gallery gallery : catalog.getGalleries()) {
+                List<String> ids = new ArrayList<>(gallery.getPackIds());
+                Collections.sort(ids, (a, b) -> EmojiCatalog.PACK_ORDER.compare(catalog.getPack(a), catalog.getPack(b)));
+                galleries.add(new EmojiCatalog.Gallery(gallery.getId(), gallery.getName(), gallery.getSortOrder(), ids));
+            }
+            return new EmojiCatalog(EmojiCatalog.CURRENT_VERSION, galleries, catalog.getPacks());
         } catch (JsonParseException | IllegalArgumentException exception) {
             throw new IOException("Invalid emoji catalog: " + exception.getMessage(), exception);
         }
@@ -62,8 +68,7 @@ final class EmojiCatalogJsonCodec {
         return gson.toJson(root) + "\n";
     }
 
-// 方法作用：解码输入内容并生成可用对象（decodeVersionTwo）。
-    private EmojiCatalog decodeVersionTwo(JsonObject root) throws IOException {
+    private EmojiCatalog decodeReferencedPacks(JsonObject root) throws IOException {
         JsonArray galleriesJson = requireArray(root, "galleries");
         List<EmojiCatalog.Gallery> galleries = new ArrayList<>();
         for (int index = 0; index < galleriesJson.size(); index++) {

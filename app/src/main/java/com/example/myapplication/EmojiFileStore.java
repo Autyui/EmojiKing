@@ -322,7 +322,11 @@ public final class EmojiFileStore {
         repository(context).deletePack(packId);
     }
 
-// 方法作用：重新计算并刷新当前显示或缓存状态（updateItemNote）。
+    public static synchronized void reorder(Context context, EmojiCatalog.Level level, String parentId,
+            String fromId, String toId) throws IOException {
+        repository(context).reorder(level, parentId, fromId, toId);
+    }
+
     public static synchronized void updateItemNote(
             Context context,
             String itemId,
