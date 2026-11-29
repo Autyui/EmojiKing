@@ -4,6 +4,7 @@ import android.content.ClipDescription;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Region;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
@@ -69,6 +70,7 @@ public class EmojiInputMethodService extends InputMethodService {
     private static final int INPUT_HEIGHT_DP = 312;
     private static final int TOOLBAR_HEIGHT_DP = 46;
     private static final int PINYIN_FLOAT_DP = 26;
+    private static final int STICKER_ROW_DP = 48;
     private static final String[] SYMBOL_CATEGORY_NAMES = {"常用", "中文", "英文", "特殊"};
     private static final String[][] SYMBOL_CATEGORY_ROWS = {
             {"，。？！：；“”", "、…（）【】《》", "@#%¥&*+-"},
@@ -78,7 +80,8 @@ public class EmojiInputMethodService extends InputMethodService {
     };
 
     private LinearLayout keyboardSurface;
-    private LinearLayout pinyinFloatBar;
+    private LinearLayout pinyinPill;
+    private final int[] insetLocation = new int[2];
     private LinearLayout toolbar;
     private LinearLayout idleBar;
     private LinearLayout candidateBar;
@@ -184,15 +187,14 @@ public class EmojiInputMethodService extends InputMethodService {
         LinearLayout outerColumn = new LinearLayout(this);
         outerColumn.setOrientation(LinearLayout.VERTICAL);
 
-        // 悬浮拼音编码条：置于固定高度键盘上方，不挤压下方 26 键布局。
-        pinyinFloatBar = new LinearLayout(this);
-        pinyinFloatBar.setOrientation(LinearLayout.HORIZONTAL);
-        pinyinFloatBar.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        pinyinFloatBar.setBackgroundColor(Color.TRANSPARENT);
-        pinyinFloatBar.setPadding(dp(8), 0, dp(8), dp(2));
-        pinyinFloatBar.setVisibility(View.GONE);
+        LinearLayout floatingRows = new LinearLayout(this);
+        floatingRows.setOrientation(LinearLayout.VERTICAL);
+        floatingRows.setGravity(Gravity.BOTTOM);
+        outerColumn.addView(floatingRows, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(PINYIN_FLOAT_DP) + dp(STICKER_ROW_DP)));
 
-        LinearLayout pinyinPill = new LinearLayout(this);
+        pinyinPill = new LinearLayout(this);
+        pinyinPill.setVisibility(View.GONE);
         pinyinPill.setOrientation(LinearLayout.HORIZONTAL);
         pinyinPill.setGravity(Gravity.CENTER_VERTICAL);
         pinyinPill.setPadding(dp(10), dp(1), dp(4), dp(1));
@@ -219,10 +221,10 @@ public class EmojiInputMethodService extends InputMethodService {
                 this, Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(6)));
         pinyinPill.addView(clearPinyin, new LinearLayout.LayoutParams(dp(24), dp(20)));
 
-        pinyinFloatBar.addView(pinyinPill, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(PINYIN_FLOAT_DP - 2)));
-        outerColumn.addView(pinyinFloatBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(PINYIN_FLOAT_DP)));
+        LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(PINYIN_FLOAT_DP - 2));
+        pillParams.setMargins(dp(8), 0, dp(8), dp(2));
+        floatingRows.addView(pinyinPill, pillParams);
 
         stickerStrip = new HorizontalScrollView(this);
         stickerStrip.setHorizontalScrollBarEnabled(false);
@@ -238,8 +240,8 @@ public class EmojiInputMethodService extends InputMethodService {
             clearComposition();
             sendEmoji(item);
         });
-        stickerStrip.addView(stickerGrid, new FrameLayout.LayoutParams(dp(52), dp(48)));
-        outerColumn.addView(stickerStrip, new LinearLayout.LayoutParams(-1, dp(48)));
+        stickerStrip.addView(stickerGrid, new FrameLayout.LayoutParams(dp(52), dp(STICKER_ROW_DP)));
+        floatingRows.addView(stickerStrip, new LinearLayout.LayoutParams(-1, dp(STICKER_ROW_DP)));
 
         keyboardSurface = new LinearLayout(this);
         keyboardSurface.setOrientation(LinearLayout.VERTICAL);
@@ -260,6 +262,29 @@ public class EmojiInputMethodService extends InputMethodService {
 
         refreshInputMode();
         return root;
+    }
+
+    @Override
+    public void onComputeInsets(Insets insets) {
+        super.onComputeInsets(insets);
+        if (keyboardSurface == null || !keyboardSurface.isShown()) return;
+
+        // 宿主按键盘主体避让。上方的拼音和表情只接收各自范围内的触摸。
+        keyboardSurface.getLocationInWindow(insetLocation);
+        insets.contentTopInsets = insetLocation[1];
+        insets.visibleTopInsets = insetLocation[1];
+        insets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+        insets.touchableRegion.set(insetLocation[0], insetLocation[1],
+                insetLocation[0] + keyboardSurface.getWidth(), keyboardSurface.getRootView().getHeight());
+        includeFloatingView(insets.touchableRegion, pinyinPill);
+        includeFloatingView(insets.touchableRegion, stickerStrip);
+    }
+
+    private void includeFloatingView(Region region, View view) {
+        if (!view.isShown()) return;
+        view.getLocationInWindow(insetLocation);
+        region.op(insetLocation[0], insetLocation[1], insetLocation[0] + view.getWidth(),
+                insetLocation[1] + view.getHeight(), Region.Op.UNION);
     }
 
     private void refreshInputMode() {
@@ -283,9 +308,7 @@ public class EmojiInputMethodService extends InputMethodService {
         candidateExpanded = false;
         currentCandidates = new Candidates();
         currentCandidatePinyin = "";
-        if (pinyinFloatBar != null) {
-            pinyinFloatBar.setVisibility(View.GONE);
-        }
+        pinyinPill.setVisibility(View.GONE);
 
         applySurfaceTheme();
         rebuildToolbar();
@@ -1156,9 +1179,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (candidateBar != null) {
             candidateBar.setVisibility(showWords ? View.VISIBLE : View.GONE);
         }
-        if (pinyinFloatBar != null) {
-            pinyinFloatBar.setVisibility(hasPinyin ? View.VISIBLE : View.GONE);
-        }
+        pinyinPill.setVisibility(hasPinyin ? View.VISIBLE : View.GONE);
         composingLabel.setText(withFixedText(pinyin));
 
         if (!hasPinyin) {
@@ -1237,7 +1258,7 @@ public class EmojiInputMethodService extends InputMethodService {
                 words.subList(0, Math.min(words.size(), CANDIDATE_LIMIT)), CANDIDATE_LIMIT);
         if (items.isEmpty()) return;
         stickerGrid.setNumColumns(items.size());
-        stickerGrid.setLayoutParams(new FrameLayout.LayoutParams(dp(52) * items.size(), dp(48)));
+        stickerGrid.setLayoutParams(new FrameLayout.LayoutParams(dp(52) * items.size(), dp(STICKER_ROW_DP)));
         stickerAdapter.setItems(items);
         stickerStrip.scrollTo(0, 0);
         stickerStrip.setVisibility(View.VISIBLE);

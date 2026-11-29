@@ -21,6 +21,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.example.myapplication.MainActivity;
@@ -182,6 +184,37 @@ public class PinyinKeyboardInstrumentedTest {
         return bounds;
     }
 
+    private int keyboardHeightInEditor() {
+        int[] height = new int[1];
+        device.runOnMainSync(() -> height[0] = ViewCompat.getRootWindowInsets(editor)
+                .getInsets(WindowInsetsCompat.Type.ime()).bottom);
+        return height[0];
+    }
+
+    @Test public void composingAndChoosingKeepTheHostKeyboardHeight() throws Exception {
+        ui.waitForIdle(300, 3000);
+        int idleHeight = keyboardHeightInEditor();
+        assertTrue(idleHeight > 0);
+        Rect q = keyBounds("输入字母q");
+        type("xianshi");
+        find("选择候选词显示");
+        ui.waitForIdle(300, 3000);
+        assertEquals(idleHeight, keyboardHeightInEditor());
+        assertEquals(q, keyBounds("输入字母q"));
+        click("展开全部候选词");
+        assertEquals(idleHeight, keyboardHeightInEditor());
+        click("收起候选词");
+        click("选择候选词显示");
+        expect("显示");
+        assertEquals(idleHeight, keyboardHeightInEditor());
+        type("x");
+        Rect clear = keyBounds("清空拼音");
+        tap(clear.centerX(), clear.centerY());
+        expect("显示");
+        assertEquals(idleHeight, keyboardHeightInEditor());
+        assertEquals(q, keyBounds("输入字母q"));
+    }
+
     @Test public void adjacentLetterTargetsStayAlignedWhileTyping() throws Exception {
         click("切换到英文");
         ui.waitForIdle(400, 3000);
@@ -235,8 +268,14 @@ public class PinyinKeyboardInstrumentedTest {
                 rich.requestFocus();
                 keyboard().showSoftInput(rich, InputMethodManager.SHOW_IMPLICIT);
             });
+            find(DELETE);
+            ui.waitForIdle(300, 3000);
+            int idleHeight = keyboardHeightInEditor();
+            assertTrue(idleHeight > 0);
             type("keai");
             find("备注表情候选");
+            ui.waitForIdle(300, 3000);
+            assertEquals(idleHeight, keyboardHeightInEditor());
             click("选择候选词可爱");
             expect("可爱");
             assertNull(lookup("备注表情候选"));
