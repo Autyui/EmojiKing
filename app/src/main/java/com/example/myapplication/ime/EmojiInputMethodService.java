@@ -174,9 +174,10 @@ public class EmojiInputMethodService extends InputMethodService {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.TRANSPARENT);
 
-        customBackgroundActive = KeyboardBackgroundStore.hasBackground(this);
         keyboardBackground = new ImageView(this);
         keyboardBackground.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        keyboardBackground.setColorFilter(0x22000000);
+        keyboardBackground.setImageBitmap(loadedBackgroundBitmap);
         keyboardBackground.setContentDescription("自定义键盘背景");
         root.addView(keyboardBackground);
 
@@ -258,7 +259,6 @@ public class EmojiInputMethodService extends InputMethodService {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
         refreshInputMode();
-        loadKeyboardBackgroundAsync();
         return root;
     }
 
@@ -484,7 +484,6 @@ public class EmojiInputMethodService extends InputMethodService {
         int generation = ++backgroundGeneration;
         long version = KeyboardBackgroundStore.version(this);
         if (version == loadedBackgroundVersion) {
-            applySurfaceTheme();
             return;
         }
         if (version == 0L) {
@@ -504,20 +503,15 @@ public class EmojiInputMethodService extends InputMethodService {
             }
             return;
         }
-        Bitmap previous = loadedBackgroundBitmap;
+        if (version != 0L && bitmap == null) {
+            Log.w(UiSupport.TAG_IME, "loadKeyboardBackground reason=读取图片失败");
+            return;
+        }
         boolean wasActive = customBackgroundActive;
         loadedBackgroundBitmap = bitmap;
         loadedBackgroundVersion = version;
         customBackgroundActive = bitmap != null;
         keyboardBackground.setImageBitmap(bitmap);
-        if (customBackgroundActive) {
-            keyboardBackground.setColorFilter(0x22000000);
-        } else {
-            keyboardBackground.clearColorFilter();
-        }
-        if (previous != null && previous != bitmap) {
-            previous.recycle();
-        }
         if (wasActive != customBackgroundActive) {
             refreshInputMode();
         } else {
@@ -582,10 +576,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (keyboardBackground != null) {
             keyboardBackground.setImageDrawable(null);
         }
-        if (loadedBackgroundBitmap != null) {
-            loadedBackgroundBitmap.recycle();
-            loadedBackgroundBitmap = null;
-        }
+        loadedBackgroundBitmap = null;
         super.onDestroy();
     }
 
