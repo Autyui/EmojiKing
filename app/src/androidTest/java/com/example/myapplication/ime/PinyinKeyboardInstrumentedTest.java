@@ -147,6 +147,73 @@ public class PinyinKeyboardInstrumentedTest {
         SystemClock.sleep(150);
     }
 
+    @Test public void enterConfirmsSpellingBeforeNewlineOrEditorAction() {
+        inputMode(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, EditorInfo.IME_ACTION_NONE);
+        type("ce");
+        click("将当前拼音上屏");
+        expect("ce");
+        click("回车或执行输入框操作");
+        expect("ce\n");
+
+        int[] received = {0};
+        inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_ACTION_SEND);
+        device.runOnMainSync(() -> editor.setOnEditorActionListener((view, action, event) -> {
+            assertEquals(EditorInfo.IME_ACTION_SEND, action);
+            received[0]++;
+            return true;
+        }));
+        setText("");
+        type("xier");
+        find("选择候选词希尔");
+        click("展开全部候选词");
+        click("按音节选字xi");
+        click("选择候选词希");
+        click("收起候选词");
+        click("将当前拼音上屏");
+        expect("希er");
+        device.runOnMainSync(() -> assertEquals(0, received[0]));
+        click("回车或执行输入框操作");
+        device.runOnMainSync(() -> assertEquals(1, received[0]));
+    }
+
+    private Rect keyBounds(String description) {
+        Rect bounds = new Rect();
+        find(description).getBoundsInScreen(bounds);
+        return bounds;
+    }
+
+    @Test public void adjacentLetterTargetsStayAlignedWhileTyping() throws Exception {
+        click("切换到英文");
+        ui.waitForIdle(400, 3000);
+        for (String pair : new String[]{"ui", "jk", "nm"}) {
+            Rect left = keyBounds("输入字母" + pair.charAt(0));
+            Rect right = keyBounds("输入字母" + pair.charAt(1));
+            assertEquals(left.right, right.left);
+            assertEquals(left.centerY(), right.centerY());
+            tap(left.right - 1, left.centerY());
+            tap(right.left + 1, right.centerY());
+        }
+        expect("uijknm");
+        click("切换到中文");
+        ui.waitForIdle(400, 3000);
+        Rect c = keyBounds("输入字母c");
+        tap(c.centerX(), c.bottom - 2);
+        find("清空拼音");
+        ui.waitForIdle(300, 3000);
+        assertEquals(c, keyBounds("输入字母c"));
+        Rect e = keyBounds("输入字母e");
+        tap(e.centerX(), e.top + 2);
+        expect("uijknmce");
+    }
+
+    private void tap(int x, int y) {
+        Rect point = new Rect(x, y, x + 1, y + 1);
+        long down = SystemClock.uptimeMillis();
+        touch(down, MotionEvent.ACTION_DOWN, point);
+        touch(down, MotionEvent.ACTION_UP, point);
+        device.waitForIdleSync();
+    }
+
     @Test public void notePicturesSendOnceAndYieldToTheHostAfterTextCommit() throws Exception {
         Context context = device.getTargetContext();
         EmojiCatalog catalog = EmojiFileStore.getCatalog(context);

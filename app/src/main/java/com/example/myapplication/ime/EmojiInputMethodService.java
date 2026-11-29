@@ -87,6 +87,7 @@ public class EmojiInputMethodService extends InputMethodService {
     private Button hideButton;
     private Button idleModeChip;
     private Button candidateExpandButton;
+    private Button enterKey;
     private TextView toolbarStatus;
     private View emojiPanelView;
     private LinearLayout galleryRail;
@@ -266,9 +267,11 @@ public class EmojiInputMethodService extends InputMethodService {
             return;
         }
         Configuration config = getResources().getConfiguration();
-        int height = textMode && config.orientation == Configuration.ORIENTATION_LANDSCAPE
-                ? Math.min(INPUT_HEIGHT_DP, Math.round(config.screenHeightDp * 0.56f))
-                : INPUT_HEIGHT_DP;
+        int height = textMode && config.orientation == Configuration.ORIENTATION_PORTRAIT
+                ? INPUT_HEIGHT_DP + 12 : INPUT_HEIGHT_DP;
+        if (textMode && config.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            height = Math.min(height, Math.round(config.screenHeightDp * 0.56f));
+        }
         keyboardSurface.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(height)));
         keyboardBackground.setLayoutParams(new FrameLayout.LayoutParams(
@@ -286,6 +289,7 @@ public class EmojiInputMethodService extends InputMethodService {
 
         applySurfaceTheme();
         rebuildToolbar();
+        enterKey = null;
         contentContainer.removeAllViews();
         if (textMode) {
             contentContainer.addView(createTextPanel(), new LinearLayout.LayoutParams(
@@ -709,10 +713,10 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(4), dp(5), dp(4), dp(5));
+        panel.setPadding(0, dp(3), 0, dp(3));
 
         addKeyRow(panel, "QWERTYUIOP", 0f, false, "1234567890");
-        addKeyRow(panel, "ASDFGHJKL", 0.5f, false, null);
+        addKeyRow(panel, "ASDFGHJKL", 0.25f, false, null);
         addKeyRow(panel, "ZXCVBNM", 0f, true, null);
 
         LinearLayout controls = new LinearLayout(this);
@@ -764,7 +768,6 @@ public class EmojiInputMethodService extends InputMethodService {
             String topDigits) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER);
-        row.setWeightSum(10f);
         if (sideSpacerWeight > 0f) {
             row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, sideSpacerWeight));
         }
@@ -777,7 +780,7 @@ public class EmojiInputMethodService extends InputMethodService {
                     : primaryTextColor();
             String shiftAction = uppercase ? (englishMode ? "切换到小写" : "恢复拼音输入") : "切换到大写";
             addKey(row, "⇧", shiftAction,
-                    view -> toggleCase(), 1.5f, 18, shiftFill,
+                    view -> toggleCase(), 1.3f, 18, shiftFill,
                     controlKeyShadowColor(), Color.TRANSPARENT, shiftText);
         }
         for (int index = 0; index < keys.length(); index++) {
@@ -788,7 +791,7 @@ public class EmojiInputMethodService extends InputMethodService {
             addLetterKey(row, key, baseKey, hint);
         }
         if (withSideControls) {
-            addDeleteKey(row, 1.5f, false);
+            addDeleteKey(row, 1.3f, false);
         }
         if (sideSpacerWeight > 0f) {
             row.addView(new View(this), new LinearLayout.LayoutParams(0, 1, sideSpacerWeight));
@@ -965,12 +968,22 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void addEnterKey(LinearLayout row, float weight) {
-        String label = resolveEnterLabel();
         int fill = customBackgroundActive ? 0xb32563eb : UiSupport.accentColor(this);
         int shadow = customBackgroundActive ? Color.TRANSPARENT : UiSupport.accentEndColor(this);
-        Button key = addKey(row, label, "回车或执行输入框操作", view -> sendEnter(),
-                weight, label.length() > 1 ? 13 : 18, fill, shadow, Color.TRANSPARENT, Color.WHITE);
-        key.setTypeface(null, Typeface.BOLD);
+        enterKey = addKey(row, "", "回车或执行输入框操作", view -> sendEnter(),
+                weight, 18, fill, shadow, Color.TRANSPARENT, Color.WHITE);
+        enterKey.setTypeface(null, Typeface.BOLD);
+        updateEnterKey();
+    }
+
+    private void updateEnterKey() {
+        if (enterKey == null) return;
+        boolean composing = pinyinBuffer.length() > 0;
+        String label = composing ? "上屏" : resolveEnterLabel();
+        if (TextUtils.equals(enterKey.getText(), label)) return;
+        enterKey.setText(label);
+        enterKey.setTextSize(label.length() > 1 ? 13 : 18);
+        enterKey.setContentDescription(composing ? "将当前拼音上屏" : "回车或执行输入框操作");
     }
 
     private String resolveEnterLabel() {
@@ -1130,6 +1143,7 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void renderCandidates() {
+        updateEnterKey();
         if (stickerStrip != null) stickerStrip.setVisibility(View.GONE);
         if (candidateStrip == null || composingLabel == null) return;
         String pinyin = remainingPinyin();
@@ -1519,13 +1533,13 @@ public class EmojiInputMethodService extends InputMethodService {
                 || field == (InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
     }
 
-    private void commitPinyin() {
+    private boolean commitPinyin() {
         if (!previousWord.isEmpty()) {
             previousWord = "";
             if (pinyinBuffer.length() == 0) renderCandidates();
         }
         if (pinyinBuffer.length() == 0) {
-            return;
+            return false;
         }
         InputConnection connection = getCurrentInputConnection();
         if (connection != null) {
@@ -1537,6 +1551,7 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         resetSpelling();
         renderCandidates();
+        return true;
     }
 
     private void commitText(String text) {
@@ -1548,7 +1563,7 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void sendEnter() {
-        commitPinyin();
+        if (commitPinyin()) return;
         InputConnection connection = getCurrentInputConnection();
         EditorInfo editorInfo = getCurrentInputEditorInfo();
         if (connection == null) {
@@ -1956,14 +1971,14 @@ public class EmojiInputMethodService extends InputMethodService {
 
     private int letterKeyColor() {
         if (customBackgroundActive) {
-            return 0x52000000;
+            return 0x78000000;
         }
         return UiSupport.isNightMode(this) ? 0xff2d3139 : Color.WHITE;
     }
 
     private int letterKeyBorderColor() {
         if (customBackgroundActive) {
-            return Color.TRANSPARENT;
+            return 0x38ffffff;
         }
         return UiSupport.isNightMode(this) ? 0xff3b404b : 0xffdce3ed;
     }
