@@ -41,6 +41,8 @@ final class PinyinDictionary {
     private static PinyinDictionary shared;
 
     private final NavigableMap<String, List<Entry>> words = new TreeMap<>();
+    final PinyinCorrection correction = new PinyinCorrection(words);
+    volatile PinyinCorrection.Ranker ranker = (input, previous, hits) -> correction.rank(hits);
     private final Map<String, List<Entry>> initials = new HashMap<>();
     private final Set<String> syllables = new HashSet<>();
     private final List<String> recent = new ArrayList<>();
@@ -66,6 +68,11 @@ final class PinyinDictionary {
             SharedPreferences prefs = context.getSharedPreferences("pinyin_usage", Context.MODE_PRIVATE);
             try (Reader input = new InputStreamReader(context.getAssets().open(ASSET), StandardCharsets.UTF_8)) {
                 shared = read(input, prefs);
+                try (Reader weights = new InputStreamReader(context.getAssets().open("pinyin-correction.txt"), StandardCharsets.UTF_8)) {
+                    shared.correction.read(weights);
+                } catch (IOException error) {
+                    Log.w("IME", "loadCorrection failed type=" + error.getClass().getSimpleName());
+                }
                 try (Reader pairs = new InputStreamReader(context.getAssets().open(PAIRS), StandardCharsets.UTF_8)) {
                     shared.readPairs(pairs);
                 } catch (IOException error) {
@@ -169,24 +176,69 @@ final class PinyinDictionary {
     static final class Choice {
         final String spelling;
         final String text;
+        final PinyinCorrection.Hit correction;
 
         Choice(String spelling, String text) {
+            this(spelling, text, null);
+        }
+
+        Choice(String spelling, String text, PinyinCorrection.Hit correction) {
             this.spelling = spelling;
             this.text = text;
+            this.correction = correction;
+        }
+
+        String label() {
+            return correction == null ? text : text + " · " + correction.reading;
         }
     }
 
     /** 按消耗的拼音分组，候选条和展开网格共享顺序，只为可见项构造 Choice。 */
     static final class Candidates extends AbstractList<Choice> {
         final Map<String, List<String>> groups = new LinkedHashMap<>();
+        final List<Choice> suggestions = new ArrayList<>(2);
+        List<String> originalWords = Collections.emptyList();
+        private int insertAt;
 
         @Override public int size() {
             int count = 0;
             for (List<String> words : groups.values()) count += words.size();
-            return count;
+            return count + suggestions.size();
         }
 
         @Override public Choice get(int index) {
+            if (index >= insertAt && index < insertAt + suggestions.size()) return suggestions.get(index - insertAt);
+            if (index >= insertAt) index -= suggestions.size();
+            return original(index);
+        }
+
+        Choice defaultChoice() {
+            return size() == suggestions.size() ? null : original(0);
+        }
+
+        int displayOffset(int original) {
+            return original >= insertAt ? original + suggestions.size() : original;
+        }
+
+        /** 补全词已在整词列表内，只移动位置，沿用普通选词与原首选。 */
+        private void promoteCompletions(String key, List<PinyinCorrection.Hit> hits) {
+            List<String> display = originalWords;
+            int slot = 1;
+            for (PinyinCorrection.Hit hit : hits) {
+                int index = display.indexOf(hit.text);
+                if (index < slot) continue;
+                if (index > slot) {
+                    if (display == originalWords) {
+                        display = new ArrayList<>(originalWords);
+                        groups.put(key, display);
+                    }
+                    display.add(slot, display.remove(index));
+                }
+                if (++slot == 3) break;
+            }
+        }
+
+        private Choice original(int index) {
             for (Map.Entry<String, List<String>> group : groups.entrySet()) {
                 List<String> words = group.getValue();
                 if (index < words.size()) return new Choice(group.getKey(), words.get(index));
@@ -197,8 +249,49 @@ final class PinyinDictionary {
     }
 
     synchronized Candidates choices(String key, String previous, boolean personal) {
+        return choices(key, previous, personal, true);
+    }
+
+    synchronized Candidates choices(String key, String previous, boolean personal,
+            boolean correct) {
+        Candidates result = originalChoices(key, previous, personal);
+        PinyinCorrection.Ranker model = ranker;
+        if (!correct || model == null) return result;
+        List<PinyinCorrection.Hit> hits = correctionHits(key, previous, personal);
+        if (hits.isEmpty()) return result;
+        if (hits.get(0).reading.startsWith(key)) {
+            result.promoteCompletions(key, hits);
+            return result;
+        }
+        model.rank(key, previous, hits);
+        for (PinyinCorrection.Hit hit : hits) {
+            if (personal && preferences != null && hit.feedback != null) {
+                int count = preferences.getInt("edit_" + hit.feedback, 0);
+                hit.score += Math.min(1.5, Math.log1p(count) * 0.4);
+            }
+        }
+        PinyinCorrection.sort(hits);
+        result.insertAt = result.isEmpty() ? 0 : 1;
+        for (PinyinCorrection.Hit hit : hits) {
+            if (hit.score < correction.threshold) break;
+            if (result.groups.get(key).contains(hit.text)) continue;
+            result.suggestions.add(new Choice(key, hit.text, hit));
+            if (result.suggestions.size() == 2) break;
+        }
+        return result;
+    }
+
+    List<PinyinCorrection.Hit> correctionHits(String key, String previous, boolean personal) {
+        if (key.length() < 4 || key.length() > 16 || initials.containsKey(key)) return Collections.emptyList();
+        String next = words.ceilingKey(key);
+        if (key.equals(next)) return Collections.emptyList();
+        return correction.shortlist(key, following(previous, personal), next != null && next.startsWith(key));
+    }
+
+    private Candidates originalChoices(String key, String previous, boolean personal) {
         Candidates result = new Candidates();
-        result.groups.put(key, queryAll(key, previous, personal));
+        result.originalWords = queryAll(key, previous, personal);
+        result.groups.put(key, result.originalWords);
         if (key.length() < 2) return result;
 
         // 后缀可完整拼读时优先全拼；同样可行的切分都保留，如 xin+gan 与 xing+an。
@@ -392,6 +485,11 @@ final class PinyinDictionary {
 
     /** 返回本次成功提交的末词。多词候选的内部切分只用于衔接相邻的两次提交。 */
     synchronized String selected(String spelling, String text, String previous, boolean personal) {
+        return selected(spelling, text, previous, personal, null);
+    }
+
+    synchronized String selected(String spelling, String text, String previous, boolean personal,
+            PinyinCorrection.Hit correction) {
         Path path = spelling.equals(cachedSpelling) && previous.equals(cachedPrevious)
                 && personal == cachedPersonal ? segments.get(text) : null;
         String first = path == null ? text : path.first;
@@ -409,7 +507,12 @@ final class PinyinDictionary {
             if (!spelling.isEmpty()) {
                 String selection = spelling + '\t' + text;
                 recent.remove("\t" + text);
-                recent.remove(selection);
+                boolean repeated = recent.remove(selection);
+                if (!repeated && editor != null && correction != null && correction.feedback != null) {
+                    String key = "edit_" + correction.feedback;
+                    int count = preferences.getInt(key, 0);
+                    if (count < 64) editor.putInt(key, count + 1);
+                }
                 recent.add(0, selection);
                 if (recent.size() > HISTORY_LIMIT) recent.remove(HISTORY_LIMIT);
                 if (editor != null) editor.putString(RECENT, join(recent));
@@ -489,7 +592,7 @@ final class PinyinDictionary {
         return pinyin == null ? "" : pinyin.trim().toLowerCase(Locale.ROOT).replace('ü', 'v');
     }
 
-    private static final class Entry {
+    static final class Entry {
         final String text;
         final int frequency;
         final double logFrequency;

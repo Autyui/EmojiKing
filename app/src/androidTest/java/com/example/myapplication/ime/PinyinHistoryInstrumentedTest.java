@@ -39,7 +39,7 @@ public class PinyinHistoryInstrumentedTest {
                 @Override public boolean commitText(CharSequence text, int position) { return false; }
             };
             assertNull(EmojiInputMethodService.submitWord(rejectingEditor, new EditorInfo(), dictionary,
-                    "我", "shijian", "事件"));
+                    "我", "shijian", "事件", null));
             PinyinDictionary reopened = load(target, prefs);
             assertFalse(reopened.following("我", true).contains("事件"));
             assertEquals("开会", reopened.following("我", true).get(0));
@@ -53,11 +53,49 @@ public class PinyinHistoryInstrumentedTest {
         }
     }
 
+    @Test public void correctionCountsOnlyConfirmedUnambiguousPersonalSelections() throws Exception {
+        Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        SharedPreferences prefs = InstrumentationRegistry.getInstrumentation().getContext()
+                .getSharedPreferences("correction-test", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+        try {
+            PinyinDictionary dict = load(target, prefs);
+            PinyinDictionary.Choice choice = dict.choices("weixn", "", false).suggestions.get(0);
+            assertEquals("微信", choice.text);
+            String key = "edit_" + choice.correction.feedback;
+            InputConnectionWrapper yes = new InputConnectionWrapper(null,false) {
+                @Override public boolean commitText(CharSequence text,int pos) { return true; }
+            };
+            InputConnectionWrapper no = new InputConnectionWrapper(null,false) {
+                @Override public boolean commitText(CharSequence text,int pos) { return false; }
+            };
+            EditorInfo editor = new EditorInfo();
+            editor.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+            assertNull(EmojiInputMethodService.submitWord(no, editor, dict, "", choice.spelling, choice.text, choice.correction));
+            editor.imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+            EmojiInputMethodService.submitWord(yes, editor, dict, "", choice.spelling, choice.text, choice.correction);
+            assertFalse(prefs.contains(key));
+            editor.imeOptions = 0;
+            EmojiInputMethodService.submitWord(yes, editor, dict, "", choice.spelling, choice.text, choice.correction);
+            PinyinDictionary reopened = load(target, prefs);
+            assertEquals(1, prefs.getInt(key,0));
+            assertEquals("微信", reopened.choices("weixn","",true).defaultChoice().text);
+            assertFalse(reopened.choices("weixn","",true).suggestions.stream().anyMatch(c -> c.text.equals("微信")));
+            PinyinDictionary.Choice repeated = reopened.choices("shanghaai","",false).suggestions.get(0);
+            assertNull(repeated.correction.feedback);
+        } finally {
+            prefs.edit().clear().commit();
+        }
+    }
+
     static PinyinDictionary load(Context target, SharedPreferences prefs) throws Exception {
         try (Reader reader = new InputStreamReader(target.getAssets().open("pinyin.tsv"), StandardCharsets.UTF_8);
              Reader pairs = new InputStreamReader(target.getAssets().open("pinyin-pairs.tsv"), StandardCharsets.UTF_8)) {
             PinyinDictionary dictionary = PinyinDictionary.read(reader, prefs);
             dictionary.readPairs(pairs);
+            try (Reader weights = new InputStreamReader(target.getAssets().open("pinyin-correction.txt"), StandardCharsets.UTF_8)) {
+                dictionary.correction.read(weights);
+            }
             return dictionary;
         }
     }

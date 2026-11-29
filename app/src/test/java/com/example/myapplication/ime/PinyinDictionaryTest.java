@@ -31,6 +31,9 @@ public class PinyinDictionaryTest {
         try (Reader pairs = Files.newBufferedReader(Paths.get("src/main/assets/pinyin-pairs.tsv"))) {
             publicDictionary.readPairs(pairs);
         }
+        try (Reader weights = Files.newBufferedReader(Paths.get("src/main/assets/pinyin-correction.txt"))) {
+            publicDictionary.correction.read(weights);
+        }
     }
 
     @Test
@@ -190,6 +193,41 @@ public class PinyinDictionaryTest {
     private static PinyinDictionary homophones() throws Exception {
         return PinyinDictionary.read(new StringReader(
                 "时间\tshi jian\t90\n事件\tshi jian\t50\n实践\tshi jian\t10\n"), null);
+    }
+
+    @Test public void correctionsKeepOriginalDefaultAndConsumeExactlyTheTypedSpelling() {
+        for (String[] sample : new String[][] {{"xieixe", "谢谢"}, {"nihap", "你好"},
+                {"weixni", "微信"}, {"weixn", "微信"}, {"shanghaai", "上海"}}) {
+            PinyinDictionary.Candidates original = publicDictionary.choices(sample[0], "", false, false);
+            PinyinDictionary.Candidates result = publicDictionary.choices(sample[0], "", false);
+            assertEquals(original.get(0).text, result.defaultChoice().text);
+            assertEquals(original.get(0).text, result.get(0).text);
+            assertTrue(result.subList(0, Math.min(3, result.size())).stream().anyMatch(
+                    c -> c.correction != null && c.text.equals(sample[1]) && c.spelling.equals(sample[0])));
+            assertEquals(original.groups, result.groups);
+        }
+        for (String key : new String[]{"ni", "xi", "weixi", "xiexie", "12345678901234567"}) {
+            assertTrue(publicDictionary.choices(key, "", false).suggestions.isEmpty());
+        }
+        PinyinDictionary.Candidates blank = new PinyinDictionary.Candidates();
+        assertTrue(blank.defaultChoice() == null);
+    }
+
+    @Test public void oneLetterCompletionsKeepTheDefaultAndOriginalNoteWords() {
+        String key = "diliuga";
+        PinyinDictionary.Candidates base = publicDictionary.choices(key, "", false, false);
+        PinyinDictionary.Candidates shown = publicDictionary.choices(key, "", false);
+        assertFalse(base.subList(0, 3).stream().anyMatch(c -> c.text.equals("第六感")));
+        assertTrue(shown.subList(0, 3).stream().anyMatch(c -> c.text.equals("第六感") && c.correction == null));
+        assertEquals(base.defaultChoice().text, shown.defaultChoice().text);
+        assertEquals(base.groups.get(key), shown.originalWords);
+        assertEquals(base.size(), shown.size());
+        assertEquals(1, Collections.frequency(shown.groups.get(key), "第六感"));
+        assertTrue(shown.suggestions.isEmpty());
+        assertTrue(publicDictionary.correctionHits("tiao", "", false).isEmpty());
+        assertTrue(publicDictionary.correctionHits("ifu", "", false).isEmpty());
+        assertTrue(publicDictionary.choices("lirn", "", false).subList(0, 3).stream()
+                .anyMatch(c -> c.text.equals("历任") && c.correction != null));
     }
 
     private static void assertFirst(String spelling, String expected) {

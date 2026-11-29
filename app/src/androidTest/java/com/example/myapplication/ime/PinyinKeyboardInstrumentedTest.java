@@ -14,6 +14,18 @@ import android.provider.Settings;
 import android.text.InputType;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewTreeObserver;
+import android.view.inspector.WindowInspector;
+import android.os.Debug;
+import android.util.Log;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import android.view.ViewConfiguration;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -42,9 +54,11 @@ public class PinyinKeyboardInstrumentedTest {
     private Activity activity;
     private EditText editor;
     private EditText other;
+    private long openedMs;
     private static final String DELETE = "删除拼音或前一个字符";
 
     @Before public void openEditor() {
+        long started = SystemClock.elapsedRealtime();
         Context context = device.getTargetContext();
         String ime = Settings.Secure.getString(context.getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
         Assume.assumeTrue("设备需要选用 EmojiKing 键盘", ime != null && ime.startsWith(context.getPackageName() + "/"));
@@ -71,7 +85,10 @@ public class PinyinKeyboardInstrumentedTest {
                 keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT);
             });
             SystemClock.sleep(300);
-            if (lookup(DELETE) != null) return;
+            if (lookup(DELETE) != null) {
+                openedMs = SystemClock.elapsedRealtime() - started;
+                return;
+            }
         } while (SystemClock.uptimeMillis() < deadline);
         throw new AssertionError("测试输入框未显示 EmojiKing 键盘");
     }
@@ -82,6 +99,220 @@ public class PinyinKeyboardInstrumentedTest {
 
     private InputMethodManager keyboard() {
         return (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+    }
+
+    @Test public void measureColdKeyboardAndFirstWord() {
+        Assume.assumeTrue(InstrumentationRegistry.getArguments().containsKey("cold"));
+        long start = SystemClock.elapsedRealtime();
+        type("nihao");
+        find("选择候选词你好");
+        Log.i("CorrectionCold", "hostToKeyMs=" + openedMs
+                + " firstWordMs=" + (SystemClock.elapsedRealtime()-start));
+    }
+
+    @Test public void correctionTapAndRawEnterConsumeTheOriginalComposition() {
+        inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        type("weixn");
+        find("选择候选词微信 · weixin");
+        click("选择首个候选或输入空格");
+        expect("为性能");
+        setText("");
+        type("weixn");
+        click("选择候选词微信 · weixin");
+        expect("微信");
+        type("shanghaai");
+        click("将当前拼音上屏");
+        expect("微信shanghaai");
+        setText("");
+        type("diliuga");
+        click("选择候选词第六感");
+        expect("第六感");
+        inputMode(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 0);
+        type("xieixe");
+        find("选择候选词系诶小儿");
+        assertNull(lookup("选择候选词谢谢 · xiexie"));
+    }
+
+    /** Locates a view in the IME window on the UI thread. */
+    private static View imeView(String description) {
+        ArrayList<View> matches = new ArrayList<>();
+        for (View root : WindowInspector.getGlobalWindowViews()) {
+            root.findViewsWithText(matches, description, View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            for (View match : matches) {
+                String label = String.valueOf(match.getContentDescription());
+                if (match.isShown() && (label.equals(description) || label.startsWith(description + "，"))) return match;
+            }
+            matches.clear();
+        }
+        return null;
+    }
+
+    private long lastKeyToDraw(String prefix, char letter, String expected) throws Exception {
+        final CountDownLatch frame = new CountDownLatch(1);
+        long[] drawn = {0};
+        int[] xy = new int[2];
+        View[] root = new View[1];
+        ViewTreeObserver.OnDrawListener observer = () -> {
+            if (drawn[0] == 0 && imeView(expected) != null) {
+                drawn[0] = System.nanoTime();
+                frame.countDown();
+            }
+        };
+        device.runOnMainSync(() -> {
+            for (char c : prefix.toCharArray()) {
+                assertTrue(imeView("输入字母" + c).performClick());
+            }
+        });
+        ui.waitForIdle(150, 3000);
+        device.runOnMainSync(() -> {
+            assertNull("目标候选已在末键之前显示", imeView(expected));
+            View key = imeView("输入字母" + letter);
+            key.getLocationOnScreen(xy);
+            xy[0] += key.getWidth()/2;
+            xy[1] += key.getHeight()/2;
+            root[0] = key.getRootView();
+            root[0].getViewTreeObserver().addOnDrawListener(observer);
+        });
+        long down = SystemClock.uptimeMillis();
+        MotionEvent press = MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, xy[0], xy[1], 0);
+        MotionEvent release = MotionEvent.obtain(down, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, xy[0], xy[1], 0);
+        long start;
+        try {
+            press.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            release.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            ui.injectInputEvent(press, true);
+            start = System.nanoTime();
+            ui.injectInputEvent(release, true);
+            if (!frame.await(3, TimeUnit.SECONDS)) {
+                fail("No candidate draw: editor=" + text() + ", candidateVisible=" + (lookup(expected) != null));
+            }
+        } finally {
+            press.recycle();
+            release.recycle();
+            device.runOnMainSync(() -> root[0].getViewTreeObserver().removeOnDrawListener(observer));
+        }
+        device.runOnMainSync(() -> imeView("将当前拼音上屏").performClick());
+        return (drawn[0] - start) / 1000;
+    }
+
+    private static long percentile(long[] timings, double q) {
+        Arrays.sort(timings);
+        return timings[(int)Math.ceil(q*timings.length)-1];
+    }
+
+    /** 回放由 train.samples 生成的冻结集；计时只包含键盘词典的候选查询。 */
+    @Test public void measureFrozenCorrection() throws Exception {
+        String corpus = InstrumentationRegistry.getArguments().getString("corpus");
+        Assume.assumeTrue(corpus != null && android.os.Build.VERSION.SDK_INT >= 29);
+        Context context = device.getTargetContext();
+        ArrayList<String[]> rows = new ArrayList<>();
+        int typos = 0, missing = 0;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                context.openFileInput(corpus), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                String[] row = line.split("\\t", -1);
+                if (!"test".equals(row[0])) continue;
+                rows.add(row);
+                if (!row[3].isEmpty()) typos++;
+                if ("missing".equals(row[1])) missing++;
+            }
+        }
+        assertTrue(missing > 0 && rows.size() > typos);
+        PinyinDictionary dict = PinyinDictionary.load(context);
+        long[] normalUs = new long[rows.size()-typos], typoUs = new long[typos], missingUs = new long[missing];
+        for (String[] row : rows.subList(0, Math.min(128, rows.size()))) dict.choices(row[2], row[4], false);
+        System.gc();
+        SystemClock.sleep(150);
+        long loaded = Debug.getPss(), peak = loaded;
+        int n = 0, t = 0, m = 0, top = 0, missingTop = 0;
+        for (String[] row : rows) {
+            long start = System.nanoTime();
+            PinyinDictionary.Candidates result = dict.choices(row[2], row[4], false);
+            long us = (System.nanoTime() - start) / 1000;
+            if (row[3].isEmpty()) normalUs[n++] = us;
+            else {
+                typoUs[t++] = us;
+                boolean isMissing = "missing".equals(row[1]);
+                if (isMissing) missingUs[m++] = us;
+                for (int i = 0; i < Math.min(3, result.size()); i++) {
+                    if (row[3].equals(result.get(i).text)) {
+                        top++;
+                        if (isMissing) missingTop++;
+                        break;
+                    }
+                }
+            }
+            if ((n+t)%32 == 0) peak = Math.max(peak, Debug.getPss());
+        }
+        long[] draw = new long[20];
+        inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        ui.waitForIdle(300, 3000);
+        for (int i = -2; i < draw.length; i++) {
+            long us = lastKeyToDraw("diliug", 'a', "选择候选词第六噶");
+            if (i >= 0) draw[i] = us;
+            if (i%4 == 0) peak = Math.max(peak, Debug.getPss());
+        }
+        System.gc();
+        SystemClock.sleep(150);
+        long hot = Debug.getPss();
+        Log.i("CorrectionBench", "top=" + top + "/" + t + " missingTop=" + missingTop + "/" + m
+                + " normalUs=" + percentile(normalUs,.5) + "/" + percentile(normalUs,.95)
+                + " typoUs=" + percentile(typoUs,.5) + "/" + percentile(typoUs,.95)
+                + " missingUs=" + percentile(missingUs,.5) + "/" + percentile(missingUs,.95)
+                + " drawUs=" + percentile(draw,.5) + "/" + percentile(draw,.95)
+                + " pssKiB=" + loaded + "/" + hot + "/" + Math.max(peak, hot));
+    }
+
+    @Test public void measureCorrectionOnDevice() throws Exception {
+        String mode = InstrumentationRegistry.getArguments().getString("ranker");
+        Assume.assumeTrue(mode != null && android.os.Build.VERSION.SDK_INT >= 29);
+        Context context = device.getTargetContext();
+        PinyinDictionary dict = PinyinDictionary.load(context);
+        PinyinCorrection.Ranker saved = dict.ranker;
+        long loadStart = System.nanoTime();
+        if ("neural".equals(mode)) {
+            dict.ranker = new QuantizedCorrection(device.getContext().getAssets().open("pinyin-ranker.bin"));
+        } else if ("off".equals(mode)) dict.ranker = null;
+        else assertEquals("stat", mode);
+        long rankerLoadUs = (System.nanoTime() - loadStart)/1000;
+        try {
+            String[] normal = {"nihao","weixin","nhao","womenjt","xier","shijian","xiexi","nh"};
+            String[] typos = {"xieixe","weixni","nihap","weixn","shanghaai","xiexiee","shnem","womeb"};
+            long[] regular = new long[256], triggered = new long[256];
+            System.gc();
+            SystemClock.sleep(150);
+            long loadedPss = Debug.getPss(), peak = loadedPss;
+            for (int i=-64; i<256; i++) {
+                int n=(i+64)%normal.length;
+                long tick=System.nanoTime();
+                dict.choices(normal[n], "", false);
+                long middle=System.nanoTime();
+                dict.choices(typos[n], "", false);
+                long end=System.nanoTime();
+                if (i >= 0) {
+                    regular[i]=(middle-tick)/1000;
+                    triggered[i]=(end-middle)/1000;
+                    if (i%16==0) peak=Math.max(peak, Debug.getPss());
+                }
+            }
+            long[] draw = new long[20];
+            inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            for (int i=-2; i<draw.length; i++) {
+                long us = lastKeyToDraw("xieix", 'e', "选择候选词系诶小儿");
+                if (i>=0) draw[i]=us;
+                if (i%4==0) peak=Math.max(peak, Debug.getPss());
+            }
+            System.gc();
+            SystemClock.sleep(150);
+            Log.i("CorrectionBench", "mode="+mode+" openMs="+openedMs+" rankerLoadUs="+rankerLoadUs
+                    +" normalUs="+percentile(regular,.5)+"/"+percentile(regular,.95)
+                    +" typoUs="+percentile(triggered,.5)+"/"+percentile(triggered,.95)
+                    +" drawUs="+percentile(draw,.5)+"/"+percentile(draw,.95)
+                    +" pssKiB="+loadedPss+"/"+Debug.getPss()+"/"+peak);
+        } finally {
+            dict.ranker=saved;
+        }
     }
 
     private AccessibilityNodeInfo lookup(String description) {
@@ -189,6 +420,101 @@ public class PinyinKeyboardInstrumentedTest {
         device.runOnMainSync(() -> height[0] = ViewCompat.getRootWindowInsets(editor)
                 .getInsets(WindowInsetsCompat.Type.ime()).bottom);
         return height[0];
+    }
+
+    /** 由屏幕上的字形边界生成实际点击坐标，包含横向滚动和音节分隔符。 */
+    private void tapSpelling(int displayOffset) throws Exception {
+        ui.waitForIdle(200, 2000);
+        int[] point = new int[2];
+        device.runOnMainSync(() -> {
+            android.widget.TextView label = (android.widget.TextView) imeView("编辑拼音");
+            label.getLocationOnScreen(point);
+            point[0] += label.getCompoundPaddingLeft() + Math.round(label.getLayout().getPrimaryHorizontal(displayOffset));
+            point[1] += label.getHeight() / 2;
+        });
+        tap(point[0], point[1]);
+        device.waitForIdleSync();
+    }
+
+    @Test public void editSpellingInPlaceKeepsSuffixCandidatesAndKeyboardHeight() throws Exception {
+        type("ceshi");
+        find("选择候选词测试");
+        ui.waitForIdle(300, 3000);
+        int height = keyboardHeightInEditor();
+        Rect q = keyBounds("输入字母q");
+        Rect small = keyBounds("编辑拼音");
+        tapSpelling(2);
+        find("收起拼音编辑");
+        assertTrue(keyBounds("编辑拼音").height() > small.height());
+        assertEquals(height, keyboardHeightInEditor());
+        assertEquals(q, keyBounds("输入字母q"));
+        click(DELETE);
+        expect("cshi");
+        type("e");
+        expect("ceshi");
+        find("选择候选词测试");
+        tapSpelling(3); // ce'|shi
+        click("拼音光标左移");
+        type("a");
+        expect("caeshi");
+        click(DELETE);
+        click("拼音光标右移");
+        type("s");
+        expect("cesshi");
+        click(DELETE);
+        tapSpelling(0);
+        click(DELETE);
+        expect("ceshi");
+        click("收起拼音编辑");
+        assertNull(lookup("拼音光标左移"));
+        click("选择候选词测试");
+        expect("测试");
+        assertEquals(q, keyBounds("输入字母q"));
+    }
+
+    @Test public void editSpellingAfterChoosingASyllableAndAcrossEditors() throws Exception {
+        type("xier");
+        find("选择候选词希尔");
+        click("展开全部候选词");
+        click("按音节选字xi");
+        click("选择候选词希");
+        expect("希er");
+        tapSpelling(2);
+        click(DELETE);
+        expect("希r");
+        type("e");
+        expect("希er");
+        click("将当前拼音上屏");
+        expect("希er");
+        type("ceshi");
+        click("编辑拼音");
+        device.runOnMainSync(() -> other.requestFocus());
+        device.waitForIdleSync();
+        type("nihao");
+        click("选择候选词你好");
+        device.runOnMainSync(() -> assertEquals("你好", other.getText().toString()));
+        assertNull(lookup("收起拼音编辑"));
+    }
+
+    @Test public void longSpellingKeepsTheEditingPositionVisible() throws Exception {
+        String original = "ceshiceshiceshiceshiceshiceshi";
+        type(original);
+        click("编辑拼音");
+        ui.waitForIdle(300, 3000);
+        device.runOnMainSync(() -> {
+            android.widget.TextView label = (android.widget.TextView) imeView("编辑拼音");
+            android.widget.HorizontalScrollView viewport = (android.widget.HorizontalScrollView) label.getParent();
+            int end = label.getCompoundPaddingLeft() + Math.round(label.getLayout().getPrimaryHorizontal(label.length()));
+            assertTrue(end > viewport.getWidth());
+            assertTrue("末尾光标应在可见区", end <= viewport.getScrollX() + viewport.getWidth());
+        });
+        click("拼音光标左移");
+        click(DELETE);
+        expect(original.substring(0, original.length() - 2) + "i");
+        click("收起拼音编辑");
+        type("a");
+        click("将当前拼音上屏");
+        expect(original.substring(0, original.length() - 2) + "ia");
     }
 
     @Test public void composingAndChoosingKeepTheHostKeyboardHeight() throws Exception {

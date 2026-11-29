@@ -69,7 +69,6 @@ public class EmojiInputMethodService extends InputMethodService {
     private static final int CANDIDATE_LIMIT = 15;
     private static final int INPUT_HEIGHT_DP = 312;
     private static final int TOOLBAR_HEIGHT_DP = 46;
-    private static final int PINYIN_FLOAT_DP = 26;
     private static final int STICKER_ROW_DP = 48;
     private static final String[] SYMBOL_CATEGORY_NAMES = {"常用", "中文", "英文", "特殊"};
     private static final String[][] SYMBOL_CATEGORY_ROWS = {
@@ -80,7 +79,7 @@ public class EmojiInputMethodService extends InputMethodService {
     };
 
     private LinearLayout keyboardSurface;
-    private LinearLayout pinyinPill;
+    private PinyinBar pinyinPill;
     private final int[] insetLocation = new int[2];
     private LinearLayout toolbar;
     private LinearLayout idleBar;
@@ -116,7 +115,6 @@ public class EmojiInputMethodService extends InputMethodService {
     private final List<Choice> fixed = new ArrayList<>();
     private HorizontalScrollView candidateScroll;
     private LinearLayout candidateStrip;
-    private TextView composingLabel;
     private PinyinDictionary pinyinDictionary;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService dictionaryExecutor;
@@ -191,40 +189,13 @@ public class EmojiInputMethodService extends InputMethodService {
         floatingRows.setOrientation(LinearLayout.VERTICAL);
         floatingRows.setGravity(Gravity.BOTTOM);
         outerColumn.addView(floatingRows, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(PINYIN_FLOAT_DP) + dp(STICKER_ROW_DP)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(PinyinBar.EXPANDED_HEIGHT + STICKER_ROW_DP)));
 
-        pinyinPill = new LinearLayout(this);
-        pinyinPill.setVisibility(View.GONE);
-        pinyinPill.setOrientation(LinearLayout.HORIZONTAL);
-        pinyinPill.setGravity(Gravity.CENTER_VERTICAL);
-        pinyinPill.setPadding(dp(10), dp(1), dp(4), dp(1));
-        pinyinPill.setElevation(dp(2));
-        pinyinPill.setBackground(UiSupport.roundedRect(
-                0xeb1e293b, 0x33ffffff, Math.max(1, dp(1)), dp(8)));
-
-        HorizontalScrollView composingScroll = new HorizontalScrollView(this);
-        composingScroll.setHorizontalScrollBarEnabled(false);
-        composingLabel = UiSupport.makeLabel(this, "", 13, Color.WHITE, Gravity.START | Gravity.CENTER_VERTICAL);
-        composingLabel.setTypeface(null, Typeface.BOLD);
-        composingLabel.setSingleLine(true);
-        composingScroll.addView(composingLabel, UiSupport.wrapMatch());
-        pinyinPill.addView(composingScroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        Button clearPinyin = UiSupport.makeButton(this, "×", "清空拼音", view -> {
-            clearComposition();
+        pinyinPill = new PinyinBar(this, this::clearComposition, () -> {
+            chooseFirstPending = false;
+            if (candidateExpanded) setCandidateExpanded(false);
         });
-        clearPinyin.setTextSize(14);
-        clearPinyin.setTextColor(0xccffffff);
-        clearPinyin.setPadding(dp(4), 0, dp(4), 0);
-        clearPinyin.setBackground(UiSupport.roundedRipple(
-                this, Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(6)));
-        pinyinPill.addView(clearPinyin, new LinearLayout.LayoutParams(dp(24), dp(20)));
-
-        LinearLayout.LayoutParams pillParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(PINYIN_FLOAT_DP - 2));
-        pillParams.setMargins(dp(8), 0, dp(8), dp(2));
-        floatingRows.addView(pinyinPill, pillParams);
+        floatingRows.addView(pinyinPill);
 
         stickerStrip = new HorizontalScrollView(this);
         stickerStrip.setHorizontalScrollBarEnabled(false);
@@ -306,6 +277,7 @@ public class EmojiInputMethodService extends InputMethodService {
         stickerStrip.setVisibility(View.GONE);
         chooseFirstPending = false;
         candidateExpanded = false;
+        pinyinPill.collapse();
         currentCandidates = new Candidates();
         currentCandidatePinyin = "";
         pinyinPill.setVisibility(View.GONE);
@@ -1052,7 +1024,12 @@ public class EmojiInputMethodService extends InputMethodService {
             return;
         }
         if (pinyinBuffer.length() == 0) compositionStart = previousWord.isEmpty() ? selectionStart : contextEnd;
-        pinyinBuffer.append(key.toLowerCase(Locale.ROOT));
+        String letter = key.toLowerCase(Locale.ROOT);
+        if (pinyinPill.cursor < 0) pinyinBuffer.append(letter);
+        else {
+            pinyinBuffer.insert(fixedLength() + pinyinPill.cursor, letter);
+            pinyinPill.cursor += letter.length();
+        }
         updateComposition();
     }
 
@@ -1100,8 +1077,14 @@ public class EmojiInputMethodService extends InputMethodService {
     private void deleteLast() {
         previousWord = "";
         if (pinyinBuffer.length() > 0) {
-            if (fixed.isEmpty()) pinyinBuffer.deleteCharAt(pinyinBuffer.length() - 1);
-            else fixed.remove(fixed.size() - 1);
+            if (pinyinPill.cursor > 0) {
+                pinyinBuffer.deleteCharAt(fixedLength() + --pinyinPill.cursor);
+            } else if (!fixed.isEmpty()) {
+                Choice last = fixed.remove(fixed.size() - 1);
+                if (pinyinPill.cursor == 0) pinyinPill.cursor = last.spelling.length();
+            } else if (pinyinPill.cursor < 0) {
+                pinyinBuffer.deleteCharAt(pinyinBuffer.length() - 1);
+            } else return;
             updateComposition();
             return;
         }
@@ -1131,13 +1114,18 @@ public class EmojiInputMethodService extends InputMethodService {
     private void resetSpelling() {
         pinyinBuffer.setLength(0);
         fixed.clear();
+        if (pinyinPill != null) pinyinPill.collapse();
         chooseFirstPending = false;
     }
 
-    private String remainingPinyin() {
+    private int fixedLength() {
         int offset = 0;
         for (Choice part : fixed) offset += part.spelling.length();
-        return pinyinBuffer.substring(offset);
+        return offset;
+    }
+
+    private String remainingPinyin() {
+        return pinyinBuffer.substring(fixedLength());
     }
 
     private String withFixedText(String suffix) {
@@ -1159,7 +1147,7 @@ public class EmojiInputMethodService extends InputMethodService {
     private void renderCandidates() {
         updateEnterKey();
         if (stickerStrip != null) stickerStrip.setVisibility(View.GONE);
-        if (candidateStrip == null || composingLabel == null) return;
+        if (candidateStrip == null || pinyinPill == null) return;
         String pinyin = remainingPinyin();
         int generation = ++candidateGeneration;
         currentCandidates = new Candidates();
@@ -1169,8 +1157,10 @@ public class EmojiInputMethodService extends InputMethodService {
 
         boolean hasPinyin = !pinyin.isEmpty();
         String previous = fixed.isEmpty() ? previousWord : fixed.get(fixed.size() - 1).text;
-        boolean personal = allowsLearning(getCurrentInputEditorInfo());
-        List<String> following = !hasPinyin && !previous.isEmpty() && pinyinDictionary != null
+        EditorInfo editor = getCurrentInputEditorInfo();
+        boolean personal = allowsLearning(editor);
+        boolean correct = !englishMode && !uppercase && !isPassword(editor);
+        List<String> following = pinyinBuffer.length() == 0 && !previous.isEmpty() && pinyinDictionary != null
                 ? pinyinDictionary.following(previous, personal) : Collections.emptyList();
         boolean showWords = hasPinyin || !following.isEmpty();
         if (idleBar != null) {
@@ -1179,8 +1169,8 @@ public class EmojiInputMethodService extends InputMethodService {
         if (candidateBar != null) {
             candidateBar.setVisibility(showWords ? View.VISIBLE : View.GONE);
         }
-        pinyinPill.setVisibility(hasPinyin ? View.VISIBLE : View.GONE);
-        composingLabel.setText(withFixedText(pinyin));
+        pinyinPill.setVisibility(pinyinBuffer.length() > 0 ? View.VISIBLE : View.GONE);
+        pinyinPill.display(withFixedText(""), pinyin);
 
         if (!hasPinyin) {
             if (!following.isEmpty()) {
@@ -1208,7 +1198,7 @@ public class EmojiInputMethodService extends InputMethodService {
             if (destroyed || generation != candidateGeneration) {
                 return;
             }
-            Candidates candidates = pinyinDictionary.choices(pinyin, previous, personal);
+            Candidates candidates = pinyinDictionary.choices(pinyin, previous, personal, correct);
             mainHandler.post(() -> applyCandidateResult(generation, pinyin, candidates));
         });
     }
@@ -1224,7 +1214,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (fixed.isEmpty()) {
             for (String prefix : candidates.groups.keySet()) {
                 if (prefix.length() < pinyin.length()) {
-                    composingLabel.setText(prefix + "'" + pinyin.substring(prefix.length()));
+                    pinyinPill.display("", prefix + "'" + pinyin.substring(prefix.length()));
                     break;
                 }
             }
@@ -1238,11 +1228,7 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         if (chooseFirstPending) {
             chooseFirstPending = false;
-            if (candidates.isEmpty()) {
-                commitPinyin();
-            } else {
-                commitCandidate(candidates.get(0));
-            }
+            commitDefault(candidates);
         }
     }
 
@@ -1253,7 +1239,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (noteIndex == null || !textMode || textPage != 0 || currentCandidatePinyin.isEmpty()
                 || !currentCandidatePinyin.equals(remainingPinyin()) || !allowsLearning(editor)
                 || !stickersEnabled(editor)) return;
-        List<String> words = currentCandidates.groups.get(currentCandidatePinyin);
+        List<String> words = currentCandidates.originalWords;
         List<EmojiCatalog.Item> items = noteIndex.match(withFixedText(""),
                 words.subList(0, Math.min(words.size(), CANDIDATE_LIMIT)), CANDIDATE_LIMIT);
         if (items.isEmpty()) return;
@@ -1293,7 +1279,7 @@ public class EmojiInputMethodService extends InputMethodService {
                 candidateStrip.addView(sep, new LinearLayout.LayoutParams(
                         Math.max(1, dp(1)), dp(16)));
             }
-            Button button = UiSupport.makeButton(this, candidate.text, (following ? "联想词" : "选择候选词") + candidate.text,
+            Button button = UiSupport.makeButton(this, candidate.label(), (following ? "联想词" : "选择候选词") + candidate.label(),
                     view -> commitCandidate(candidate));
             button.setTextSize(17);
             button.setSingleLine(true);
@@ -1406,8 +1392,8 @@ public class EmojiInputMethodService extends InputMethodService {
                                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
                     }
                     Choice candidate = getItem(position);
-                    candidateButton.setText(candidate.text);
-                    candidateButton.setContentDescription("选择候选词" + candidate.text);
+                    candidateButton.setText(candidate.label());
+                    candidateButton.setContentDescription("选择候选词" + candidate.label());
                     candidateButton.setTextColor(primaryTextColor());
                     candidateButton.setBackground(UiSupport.roundedRipple(
                             EmojiInputMethodService.this, letterKeyColor(),
@@ -1426,7 +1412,7 @@ public class EmojiInputMethodService extends InputMethodService {
                     if (group.getValue().isEmpty()) continue;
                     String spelling = group.getKey();
                     boolean whole = spelling.equals(currentCandidatePinyin);
-                    int position = offset;
+                    int position = candidates.displayOffset(offset);
                     groups.addView(makeToolbarButton(whole ? "整词" : spelling,
                             whole ? "查看整词候选" : "按音节选字" + spelling, 13, v -> grid.setSelection(position)));
                     offset += group.getValue().size();
@@ -1485,27 +1471,31 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         String pinyin = remainingPinyin();
         if (pinyin.equals(currentCandidatePinyin)) {
-            if (currentCandidates.isEmpty()) {
-                commitPinyin();
-            } else {
-                commitCandidate(currentCandidates.get(0));
-            }
+            commitDefault(currentCandidates);
         } else {
             chooseFirstPending = true;
             renderCandidates();
         }
     }
 
+    private void commitDefault(Candidates candidates) {
+        Choice choice = candidates.defaultChoice();
+        if (choice == null) commitPinyin();
+        else commitCandidate(choice);
+    }
+
     private void commitCandidate(Choice choice) {
         String spelling = pinyinBuffer.toString();
         if (choice.spelling.length() < remainingPinyin().length()) {
             fixed.add(choice);
+            pinyinPill.collapse();
             updateComposition();
             return;
         }
         String candidate = withFixedText(choice.text);
-        String lastWord = submitWord(getCurrentInputConnection(), getCurrentInputEditorInfo(), pinyinDictionary,
-                previousWord, spelling, candidate);
+        EditorInfo editor = getCurrentInputEditorInfo();
+        String lastWord = submitWord(getCurrentInputConnection(), editor, pinyinDictionary,
+                previousWord, spelling, candidate, choice.correction);
         chooseFirstPending = false;
         if (lastWord == null) {
             previousWord = "";
@@ -1525,10 +1515,10 @@ public class EmojiInputMethodService extends InputMethodService {
 
     /** 宿主拒绝提交返回 null，受限编辑框成功提交时返回空上下文。 */
     static String submitWord(InputConnection connection, EditorInfo editor, PinyinDictionary dictionary,
-            String previous, String spelling, String candidate) {
+            String previous, String spelling, String candidate, PinyinCorrection.Hit correction) {
         if (connection == null || !connection.commitText(candidate, 1)) return null;
         if (dictionary == null || isPassword(editor)) return "";
-        return dictionary.selected(spelling, candidate, previous, allowsLearning(editor));
+        return dictionary.selected(spelling, candidate, previous, allowsLearning(editor), correction);
     }
 
     private static boolean allowsLearning(EditorInfo editor) {
