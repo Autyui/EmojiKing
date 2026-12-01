@@ -1605,7 +1605,8 @@ public class EmojiInputMethodService extends InputMethodService {
         stopRepeatingDelete();
         previousWord = "";
         resetSpelling();
-        chooseFirstPending = false;
+        textMode = true;
+        textPage = 0;
         candidateGeneration++;
         super.onFinishInputView(finishingInput);
     }

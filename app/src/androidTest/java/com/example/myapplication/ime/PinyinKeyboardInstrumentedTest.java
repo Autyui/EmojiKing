@@ -422,6 +422,37 @@ public class PinyinKeyboardInstrumentedTest {
         return height[0];
     }
 
+    private void hideAndReopenIn(EditText destination) {
+        long deadline = SystemClock.uptimeMillis() + 4000;
+        while (keyboardHeightInEditor() == 0 && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(40);
+        assertTrue("输入法应已显示", keyboardHeightInEditor() > 0);
+        click("收起键盘");
+        deadline = SystemClock.uptimeMillis() + 4000;
+        while (lookup("收起键盘") != null && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(40);
+        assertNull("输入法窗口应已收起", lookup("收起键盘"));
+        assertEquals("输入法应已收起", 0, keyboardHeightInEditor());
+        device.runOnMainSync(() -> destination.requestFocus());
+        device.waitForIdleSync();
+        device.runOnMainSync(() -> keyboard().showSoftInput(destination, InputMethodManager.SHOW_IMPLICIT));
+        find("输入字母q");
+    }
+
+    @Test public void reopeningKeyboardReturnsFromAuxiliaryPanelsToTyping() {
+        click("打开数字键盘");
+        click("输入1");
+        click("输入2");
+        expect("12");
+        hideAndReopenIn(other);
+        for (String panel : new String[]{"打开符号面板", "切换到表情图库"}) {
+            click(panel);
+            find("返回文字键盘");
+            hideAndReopenIn(other);
+        }
+        word("nihao", "你好");
+        device.runOnMainSync(() -> assertEquals("你好", other.getText().toString()));
+        expect("12");
+    }
+
     /** 由屏幕上的字形边界生成实际点击坐标，包含横向滚动和音节分隔符。 */
     private void tapSpelling(int displayOffset) throws Exception {
         ui.waitForIdle(200, 2000);
