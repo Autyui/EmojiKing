@@ -26,6 +26,7 @@ import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.inspector.WindowInspector;
 import android.os.Debug;
+import android.os.Bundle;
 import android.util.Log;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -69,6 +70,8 @@ public class PinyinKeyboardInstrumentedTest {
     private EditText editor;
     private EditText other;
     private long openedMs;
+    private PinyinDictionary benchmarkDictionary;
+    private String benchmark;
     private static final String DELETE = "删除拼音或前一个字符";
 
     @Before public void openEditor() {
@@ -101,6 +104,16 @@ public class PinyinKeyboardInstrumentedTest {
             SystemClock.sleep(300);
             if (lookup(DELETE) != null) {
                 openedMs = SystemClock.elapsedRealtime() - started;
+                benchmark = InstrumentationRegistry.getArguments().getString("benchmark");
+                if (benchmark != null) {
+                    benchmarkDictionary = PinyinDictionary.load(context);
+                    if ("A8".equals(benchmark)) PinyinGapCorrection.disable(benchmarkDictionary);
+                    else {
+                        assertEquals("C16", benchmark);
+                        assertTrue("Expected the app's default ranker",
+                                benchmarkDictionary.search instanceof PinyinGapCorrection);
+                    }
+                }
                 return;
             }
         } while (SystemClock.uptimeMillis() < deadline);
@@ -108,6 +121,8 @@ public class PinyinKeyboardInstrumentedTest {
     }
 
     @After public void closeEditor() {
+        if ("A8".equals(benchmark) && benchmarkDictionary != null)
+            PinyinGapCorrection.enable(benchmarkDictionary, activity.getAssets());
         if (activity != null) device.runOnMainSync(() -> activity.finish());
     }
 
@@ -253,6 +268,7 @@ public class PinyinKeyboardInstrumentedTest {
         inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         type("weixn");
         find("选择候选词微信 · weixin");
+        if ("C16".equals(benchmark)) assertTrue(PinyinGapCorrection.isLoaded(benchmarkDictionary));
         click("选择首个候选或输入空格");
         expect("为性能");
         setText("");
@@ -287,8 +303,12 @@ public class PinyinKeyboardInstrumentedTest {
     }
 
     private long lastKeyToDraw(String prefix, char letter, String expected) throws Exception {
+        return lastKeyToDraw(prefix, letter, expected, true);
+    }
+
+    private long lastKeyToDraw(String prefix, char letter, String expected, boolean restart) throws Exception {
         setText("");
-        device.runOnMainSync(() -> keyboard().restartInput(editor));
+        if (restart) device.runOnMainSync(() -> keyboard().restartInput(editor));
         ui.waitForIdle(200, 3000);
         final CountDownLatch frame = new CountDownLatch(1);
         long[] drawn = {0};
@@ -342,68 +362,291 @@ public class PinyinKeyboardInstrumentedTest {
         return timings[(int)Math.ceil(q*timings.length)-1];
     }
 
-    /** 回放由 train.samples 生成的冻结集；计时只包含键盘词典的候选查询。 */
+    @Test public void defaultGapCorrectionLoadsOnDemandAndFallsBackOnReadFailure() {
+        Assume.assumeFalse("A8".equals(benchmark));
+        PinyinDictionary dict = PinyinDictionary.load(activity);
+        assertTrue(dict.search instanceof PinyinGapCorrection);
+        boolean alreadyLoaded = PinyinGapCorrection.isLoaded(dict);
+        dict.choices("ceshi", "", false);
+        dict.choices("ache", "", false, false);
+        assertEquals(alreadyLoaded, PinyinGapCorrection.isLoaded(dict));
+        PinyinDictionary.Candidates ranked = dict.choices("ache", "", false);
+        assertTrue(PinyinGapCorrection.isLoaded(dict));
+        assertTrue(ranked.subList(0, Math.min(3, ranked.size())).stream().anyMatch(c -> "马车".equals(c.text)));
+        int[] reads = {0};
+        PinyinGapCorrection.enable(dict, () -> {
+            reads[0]++;
+            throw new java.io.FileNotFoundException("test fixture");
+        });
+        try {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                PinyinDictionary.Candidates result = dict.choices("ache", "", false);
+                assertFalse(result.subList(0, Math.min(3, result.size())).stream().anyMatch(c -> "马车".equals(c.text)));
+                assertSame(dict.correction, dict.search);
+            }
+            assertEquals(1, reads[0]);
+        } finally {
+            PinyinGapCorrection.enable(dict, activity.getAssets());
+        }
+    }
+
+    /** 连续 PSS 采样在独立的内存轮启用，查询延迟轮不运行采样线程。 */
+    private static final class PssSampler extends Thread implements AutoCloseable {
+        final long before = Debug.getPss();
+        final CountDownLatch started = new CountDownLatch(1);
+        long peak = before, count, maxGapUs;
+        private long phasePeak = before;
+        private volatile boolean sampling = true;
+
+        @Override public void run() {
+            long last = System.nanoTime();
+            started.countDown();
+            while (sampling) {
+                sample();
+                long now = System.nanoTime();
+                maxGapUs = Math.max(maxGapUs, (now - last) / 1000);
+                last = now;
+                count++;
+                SystemClock.sleep(10);
+            }
+        }
+
+        private synchronized long sample() {
+            long pss = Debug.getPss();
+            phasePeak = Math.max(phasePeak, pss);
+            peak = Math.max(peak, pss);
+            return pss;
+        }
+
+        synchronized void finishPhase(String mode, String phase) {
+            long pss = sample();
+            Runtime vm = Runtime.getRuntime();
+            long heap = vm.totalMemory(), used = heap - vm.freeMemory();
+            Log.i("CorrectionPss", "mode=" + mode + " pid=" + android.os.Process.myPid() + " phase=" + phase
+                    + " endKiB=" + pss + " phasePeakKiB=" + phasePeak + " heapUsedBytes=" + used
+                    + " heapTotalBytes=" + heap + " artAllocatedBytes=" + Debug.getRuntimeStat("art.gc.bytes-allocated"));
+            phasePeak = pss;
+        }
+
+        @Override public void close() throws InterruptedException {
+            sampling = false;
+            join();
+        }
+    }
+
+    /** 读取指定语料分组，候选查询与末键抬起至绘制分别计时。 */
     @Test public void measureFrozenCorrection() throws Exception {
-        String corpus = InstrumentationRegistry.getArguments().getString("corpus");
+        Bundle args = InstrumentationRegistry.getArguments();
+        String corpus = args.getString("corpus");
         Assume.assumeTrue(corpus != null && android.os.Build.VERSION.SDK_INT >= 29);
         Context context = device.getTargetContext();
         ArrayList<String[]> rows = new ArrayList<>();
-        int typos = 0, missing = 0;
+        String fold = args.getString("fold", "test");
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 context.openFileInput(corpus), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 String[] row = line.split("\\t", -1);
-                if (!"test".equals(row[0])) continue;
+                if (!fold.equals(row[0])) continue;
                 rows.add(row);
-                if (!row[3].isEmpty()) typos++;
-                if ("missing".equals(row[1])) missing++;
             }
         }
-        assertTrue(missing > 0 && rows.size() > typos);
         PinyinDictionary dict = PinyinDictionary.load(context);
-        long[] normalUs = new long[rows.size()-typos], typoUs = new long[typos], missingUs = new long[missing];
-        for (String[] row : rows.subList(0, Math.min(128, rows.size()))) dict.choices(row[2], row[4], false);
-        System.gc();
-        SystemClock.sleep(150);
-        long loaded = Debug.getPss(), peak = loaded;
-        int n = 0, t = 0, m = 0, top = 0, missingTop = 0;
+        if (benchmark == null) {
+            replayCorpus(dict, rows, null, "legacy");
+            return;
+        }
+        String measurement = args.getString("measurement", "latency");
+        assertFalse(PinyinGapCorrection.isLoaded(dict));
+        if ("coldDraw".equals(measurement)) {
+            inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            long draw = lastKeyToDraw("jia", 'i', "选择候选词家里 · jiali");
+            assertEquals("C16".equals(benchmark), PinyinGapCorrection.isLoaded(dict));
+            Log.i("CorrectionCold", "mode=" + benchmark + " pid=" + android.os.Process.myPid()
+                    + " hostToKeyMs=" + openedMs + " firstEligibleDrawUs=" + draw);
+        } else {
+            assertTrue("Unknown measurement", Arrays.asList("latency", "memory", "profile").contains(measurement));
+            replayCorpus(dict, rows, benchmark, measurement);
+        }
+    }
+
+    private void replayCorpus(PinyinDictionary dict, ArrayList<String[]> rows, String mode,
+            String measurement) throws Exception {
+        int typos = 0, missing = 0;
         for (String[] row : rows) {
-            long start = System.nanoTime();
-            PinyinDictionary.Candidates result = dict.choices(row[2], row[4], false);
-            long us = (System.nanoTime() - start) / 1000;
-            if (row[3].isEmpty()) normalUs[n++] = us;
-            else {
-                typoUs[t++] = us;
-                boolean isMissing = "missing".equals(row[1]);
-                if (isMissing) missingUs[m++] = us;
-                for (int i = 0; i < Math.min(3, result.size()); i++) {
-                    if (row[3].equals(result.get(i).text)) {
-                        top++;
-                        if (isMissing) missingTop++;
-                        break;
+            if (!row[3].isEmpty()) typos++;
+            if ("missing".equals(row[1])) missing++;
+        }
+        assertTrue(missing > 0 && rows.size() > typos);
+        long[] normalUs = new long[rows.size()-typos], typoUs = new long[typos], missingUs = new long[missing];
+        boolean legacy = mode == null;
+        boolean profile = "profile".equals(measurement);
+        boolean memory = profile || "memory".equals(measurement);
+        boolean continuousDraw = profile && "true".equals(
+                InstrumentationRegistry.getArguments().getString("continuousDraw"));
+        boolean measureDraw = !profile || !"false".equals(
+                InstrumentationRegistry.getArguments().getString("profileDraw", "true"));
+        if (!legacy) {
+            System.gc();
+            SystemClock.sleep(150);
+        }
+        PssSampler sampler = memory ? new PssSampler() : null;
+        try {
+            if (memory) {
+                sampler.start();
+                assertTrue("PSS sampling did not start", sampler.started.await(3, TimeUnit.SECONDS));
+                if (profile) sampler.finishPhase(mode, "before");
+            }
+            long coldUs = 0;
+            if (!legacy) {
+                long start = System.nanoTime();
+                PinyinDictionary.Candidates first = dict.choices("jiai", "", false);
+                coldUs = (System.nanoTime() - start) / 1000;
+                assertTrue(first.suggestions.stream().anyMatch(c -> c.text.equals("家里")));
+                assertEquals("C16".equals(mode), PinyinGapCorrection.isLoaded(dict));
+            }
+            long firstPss = memory ? Debug.getPss() : 0;
+            if (profile) sampler.finishPhase(mode, "load");
+            for (String[] row : rows.subList(0, Math.min(128, rows.size()))) dict.choices(row[2], row[4], false);
+            System.gc();
+            SystemClock.sleep(150);
+            long loaded = memory || legacy ? Debug.getPss() : 0, peak = loaded;
+            if (profile) sampler.finishPhase(mode, "warmup");
+            int n = 0, t = 0, m = 0, top = 0, missingTop = 0;
+            for (String[] row : rows) {
+                long start = System.nanoTime();
+                PinyinDictionary.Candidates result = dict.choices(row[2], row[4], false);
+                long us = (System.nanoTime() - start) / 1000;
+                if (row[3].isEmpty()) normalUs[n++] = us;
+                else {
+                    typoUs[t++] = us;
+                    boolean isMissing = "missing".equals(row[1]);
+                    if (isMissing) missingUs[m++] = us;
+                    for (int i = 0; i < Math.min(3, result.size()); i++) {
+                        if (row[3].equals(result.get(i).text)) {
+                            top++;
+                            if (isMissing) missingTop++;
+                            break;
+                        }
+                    }
+                }
+                if (legacy && (n+t)%32 == 0) peak = Math.max(peak, Debug.getPss());
+            }
+            if (profile) sampler.finishPhase(mode, "queries");
+            long[] draw = new long[20];
+            if (measureDraw) {
+                inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+                ui.waitForIdle(300, 3000);
+                for (int i = -2; i < draw.length; i++) {
+                    long us = legacy ? lastKeyToDraw("diliug", 'a', "选择候选词第六噶")
+                            : lastKeyToDraw("jia", 'i', "选择候选词家里 · jiali", !continuousDraw);
+                    if (i >= 0) draw[i] = us;
+                    if (legacy && i%4 == 0) peak = Math.max(peak, Debug.getPss());
+                }
+                if (profile) sampler.finishPhase(mode, "draw");
+            }
+            System.gc();
+            SystemClock.sleep(150);
+            long hot = memory || legacy ? Debug.getPss() : 0;
+            if (memory) {
+                if (profile) sampler.finishPhase(mode, "settled");
+                sampler.close();
+                peak = Math.max(Math.max(sampler.peak, firstPss), loaded);
+                Log.i("CorrectionPss", "mode=" + mode + " pid=" + android.os.Process.myPid()
+                        + " beforeKiB=" + sampler.before + " firstKiB=" + firstPss + " warmKiB=" + loaded
+                        + " hotKiB=" + hot + " peakKiB=" + Math.max(peak, hot) + " samples=" + sampler.count
+                        + " maxGapUs=" + sampler.maxGapUs);
+                if (profile) {
+                    long settledAt = SystemClock.elapsedRealtime();
+                    Debug.MemoryInfo info = new Debug.MemoryInfo();
+                    for (int afterGcMs : new int[]{150, 1000, 3000}) {
+                        SystemClock.sleep(Math.max(0L, settledAt + afterGcMs - 150 - SystemClock.elapsedRealtime()));
+                        Debug.getMemoryInfo(info);
+                        Log.i("CorrectionPss", "mode=" + mode + " continuous=" + continuousDraw
+                                + " afterGcMs=" + afterGcMs + " totalKiB=" + info.getTotalPss()
+                                + " javaKiB=" + info.getMemoryStat("summary.java-heap")
+                                + " nativeKiB=" + info.getMemoryStat("summary.native-heap")
+                                + " graphicsKiB=" + info.getMemoryStat("summary.graphics")
+                                + " codeKiB=" + info.getMemoryStat("summary.code")
+                                + " gcCount=" + Debug.getRuntimeStat("art.gc.gc-count"));
                     }
                 }
             }
-            if ((n+t)%32 == 0) peak = Math.max(peak, Debug.getPss());
+            Log.i("CorrectionBench", "mode=" + (legacy ? "legacy" : mode) + " measurement=" + measurement
+                    + " pid=" + android.os.Process.myPid() + " rows=" + rows.size() + " coldQueryUs=" + coldUs
+                    + " top=" + top + "/" + t + " missingTop=" + missingTop + "/" + m
+                    + " normalUs=" + percentile(normalUs,.5) + "/" + percentile(normalUs,.95)
+                    + " typoUs=" + percentile(typoUs,.5) + "/" + percentile(typoUs,.95)
+                    + " missingUs=" + percentile(missingUs,.5) + "/" + percentile(missingUs,.95)
+                    + (measureDraw ? " drawUs=" + percentile(draw,.5) + "/" + percentile(draw,.95) : "")
+                    + (legacy ? " pssKiB=" + loaded + "/" + hot + "/" + Math.max(peak, hot) : ""));
+        } finally {
+            if (memory && sampler.isAlive()) sampler.close();
         }
-        long[] draw = new long[20];
+    }
+
+    @Test public void rapidTypingDiscardsPendingCorrections() throws Exception {
+        Assume.assumeTrue(benchmark != null && android.os.Build.VERSION.SDK_INT >= 29);
         inputMode(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        ui.waitForIdle(300, 3000);
-        for (int i = -2; i < draw.length; i++) {
-            long us = lastKeyToDraw("diliug", 'a', "选择候选词第六噶");
-            if (i >= 0) draw[i] = us;
-            if (i%4 == 0) peak = Math.max(peak, Debug.getPss());
+        replacePendingInput(benchmarkDictionary, false);
+        replacePendingInput(benchmarkDictionary, true);
+    }
+
+    private void replacePendingInput(PinyinDictionary dict, boolean changeEditor) throws Exception {
+        PinyinCorrection.Ranker active = dict.ranker;
+        CountDownLatch computed = new CountDownLatch(1), release = new CountDownLatch(1);
+        boolean[] timedOut = {false}, staleFrame = {false};
+        View[] root = new View[1];
+        ViewTreeObserver.OnDrawListener checkFrame = () -> {
+            if (imeView("选择候选词家里 · jiali") != null) staleFrame[0] = true;
+        };
+        dict.ranker = (key, previous, hits) -> {
+            active.rank(key, previous, hits);
+            if (!key.equals("jiai")) return;
+            computed.countDown();
+            try {
+                timedOut[0] = !release.await(8, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                timedOut[0] = true;
+            }
+        };
+        try {
+            type("jiai");
+            assertTrue("Old query must reach the ranker", computed.await(4, TimeUnit.SECONDS));
+            device.runOnMainSync(() -> {
+                root[0] = imeView(DELETE).getRootView();
+                root[0].getViewTreeObserver().addOnDrawListener(checkFrame);
+                if (changeEditor) {
+                    other.requestFocus();
+                    keyboard().restartInput(other);
+                    keyboard().showSoftInput(other, InputMethodManager.SHOW_IMPLICIT);
+                } else {
+                    assertTrue(imeView(DELETE).performClick());
+                    assertTrue(imeView("输入字母l").performClick());
+                    assertTrue(imeView("输入字母i").performClick());
+                }
+            });
+            if (changeEditor) ui.waitForIdle(100, 2000);
+            release.countDown();
+            if (changeEditor) {
+                type("nihao");
+                click("选择候选词你好");
+                device.runOnMainSync(() -> assertEquals("你好", other.getText().toString()));
+            } else {
+                click("选择候选词家里");
+                expect("家里");
+            }
+            device.runOnMainSync(() -> assertFalse("Superseded correction was drawn", staleFrame[0]));
+            assertFalse("Old query timed out before its editor was changed", timedOut[0]);
+        } finally {
+            release.countDown();
+            dict.ranker = active;
+            device.runOnMainSync(() -> {
+                if (root[0] != null && root[0].getViewTreeObserver().isAlive())
+                    root[0].getViewTreeObserver().removeOnDrawListener(checkFrame);
+            });
         }
-        System.gc();
-        SystemClock.sleep(150);
-        long hot = Debug.getPss();
-        Log.i("CorrectionBench", "top=" + top + "/" + t + " missingTop=" + missingTop + "/" + m
-                + " normalUs=" + percentile(normalUs,.5) + "/" + percentile(normalUs,.95)
-                + " typoUs=" + percentile(typoUs,.5) + "/" + percentile(typoUs,.95)
-                + " missingUs=" + percentile(missingUs,.5) + "/" + percentile(missingUs,.95)
-                + " drawUs=" + percentile(draw,.5) + "/" + percentile(draw,.95)
-                + " pssKiB=" + loaded + "/" + hot + "/" + Math.max(peak, hot));
     }
 
     @Test public void measureCorrectionOnDevice() throws Exception {
@@ -411,14 +654,16 @@ public class PinyinKeyboardInstrumentedTest {
         Assume.assumeTrue(mode != null && android.os.Build.VERSION.SDK_INT >= 29);
         Context context = device.getTargetContext();
         PinyinDictionary dict = PinyinDictionary.load(context);
+        PinyinCorrection savedSearch = dict.search;
         PinyinCorrection.Ranker saved = dict.ranker;
-        long loadStart = System.nanoTime();
-        if ("neural".equals(mode)) {
-            dict.ranker = new QuantizedCorrection(device.getContext().getAssets().open("pinyin-ranker.bin"));
-        } else if ("off".equals(mode)) dict.ranker = null;
-        else assertEquals("stat", mode);
-        long rankerLoadUs = (System.nanoTime() - loadStart)/1000;
         try {
+            PinyinGapCorrection.disable(dict);
+            long loadStart = System.nanoTime();
+            if ("neural".equals(mode)) {
+                dict.ranker = new QuantizedCorrection(device.getContext().getAssets().open("pinyin-ranker.bin"));
+            } else if ("off".equals(mode)) dict.ranker = null;
+            else assertEquals("stat", mode);
+            long rankerLoadUs = (System.nanoTime() - loadStart)/1000;
             String[] normal = {"nihao","weixin","nhao","womenjt","xier","shijian","xiexi","nh"};
             String[] typos = {"xieixe","weixni","nihap","weixn","shanghaai","xiexiee","shnem","womeb"};
             long[] regular = new long[256], triggered = new long[256];
@@ -453,7 +698,10 @@ public class PinyinKeyboardInstrumentedTest {
                     +" drawUs="+percentile(draw,.5)+"/"+percentile(draw,.95)
                     +" pssKiB="+loadedPss+"/"+Debug.getPss()+"/"+peak);
         } finally {
-            dict.ranker=saved;
+            synchronized (dict) {
+                dict.search = savedSearch;
+                dict.ranker = saved;
+            }
         }
     }
 
@@ -495,6 +743,10 @@ public class PinyinKeyboardInstrumentedTest {
         String pack = "instrumented-IT-example";
         Assume.assumeTrue(store.packs().isEmpty());
         PinyinDictionary dictionary = PinyinDictionary.load(activity);
+        if ("C16".equals(benchmark)) {
+            dictionary.choices("jiai", "", false);
+            assertTrue(PinyinGapCorrection.isLoaded(dictionary));
+        }
         System.gc(); SystemClock.sleep(150);
         long before = Debug.getPss();
         try {

@@ -136,6 +136,8 @@ public class EmojiInputMethodService extends InputMethodService {
     private final List<Choice> fixed = new ArrayList<>();
     private HorizontalScrollView candidateScroll;
     private LinearLayout candidateStrip;
+    private final List<View> candidateCells = new ArrayList<>();
+    private TextView candidateMessage;
     private PinyinDictionary pinyinDictionary;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ExecutorService dictionaryExecutor;
@@ -333,6 +335,9 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void rebuildToolbar() {
+        clearCandidateStrip();
+        candidateCells.clear();
+        candidateMessage = null;
         toolbar.removeAllViews();
         idleBar = null;
         candidateBar = null;
@@ -1475,7 +1480,7 @@ public class EmojiInputMethodService extends InputMethodService {
         int generation = ++candidateGeneration;
         currentCandidates = new Candidates();
         currentCandidatePinyin = "";
-        candidateStrip.removeAllViews();
+        clearCandidateStrip();
         updateCandidateExpandButton(false);
 
         boolean hasPinyin = !pinyin.isEmpty();
@@ -1498,7 +1503,7 @@ public class EmojiInputMethodService extends InputMethodService {
         if (!hasPinyin) {
             if (!following.isEmpty()) {
                 Candidates predictions = new Candidates();
-                predictions.groups.put("", following.subList(0, Math.min(CANDIDATE_LIMIT, following.size())));
+                predictions.groups.put("", following);
                 renderCandidateButtons(predictions);
                 candidateExpandButton.setText("×");
                 candidateExpandButton.setContentDescription("收起联想词");
@@ -1542,7 +1547,7 @@ public class EmojiInputMethodService extends InputMethodService {
                 }
             }
         }
-        renderCandidateButtons(candidates.subList(0, Math.min(CANDIDATE_LIMIT, candidates.size())));
+        renderCandidateButtons(candidates);
         showStickerCandidates();
         candidateScroll.scrollTo(0, 0);
         updateCandidateExpandButton(!candidates.isEmpty());
@@ -1586,46 +1591,65 @@ public class EmojiInputMethodService extends InputMethodService {
         stickerToggle.setEnabled(editor != null && !TextUtils.isEmpty(editor.packageName));
     }
 
+    private void clearCandidateStrip() {
+        if (candidateStrip == null) return;
+        // 先取消待处理的点击并移除触摸目标，再允许同一位置绑定其他词。
+        candidateStrip.cancelPendingInputEvents();
+        candidateStrip.removeAllViews();
+        for (int i = 0; i < candidateCells.size(); i += 2) {
+            Button button = (Button) candidateCells.get(i);
+            if (button.getTag() == null) break;
+            button.setTag(null);
+            button.setText(null);
+            button.setContentDescription(null);
+        }
+    }
+
+    private void addCandidateCell(boolean primary) {
+        if (!primary) {
+            View divider = new View(this);
+            divider.setBackgroundColor(customBackgroundActive ? 0x44ffffff : UiSupport.dividerColor(this));
+            divider.setLayoutParams(new LinearLayout.LayoutParams(Math.max(1, dp(1)), dp(16)));
+            candidateCells.add(divider);
+        }
+        Button button = UiSupport.makeButton(this, "", "", view -> {
+            Choice choice = (Choice) view.getTag();
+            if (choice != null) commitCandidate(choice);
+        });
+        button.setTextSize(17);
+        button.setSingleLine(true);
+        button.setMinWidth(dp(46));
+        button.setPadding(dp(14), 0, dp(14), 0);
+        button.setTypeface(null, primary ? Typeface.BOLD : Typeface.NORMAL);
+        button.setTextColor(primary && !customBackgroundActive
+                ? UiSupport.selectedTextColor(this) : primaryTextColor());
+        int fill = primary ? (customBackgroundActive ? 0x66000000 : UiSupport.selectedColor(this))
+                : Color.TRANSPARENT;
+        button.setBackground(UiSupport.roundedRipple(this, fill, Color.TRANSPARENT, 0, dp(10)));
+        applyCustomShadow(button);
+        button.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        candidateCells.add(button);
+    }
+
     private void renderCandidateButtons(List<Choice> candidates) {
-        if (candidateStrip == null) {
+        clearCandidateStrip();
+        if (candidates.isEmpty()) {
+            showCandidateMessage("无候选");
             return;
         }
-        candidateStrip.removeAllViews();
-        for (int index = 0; index < candidates.size(); index++) {
-            Choice candidate = candidates.get(index);
-            boolean following = pinyinBuffer.length() == 0;
-            boolean primary = index == 0;
-            if (index > 0) {
-                View sep = new View(this);
-                sep.setBackgroundColor(customBackgroundActive
-                        ? 0x44ffffff : UiSupport.dividerColor(this));
-                candidateStrip.addView(sep, new LinearLayout.LayoutParams(
-                        Math.max(1, dp(1)), dp(16)));
-            }
-            Button button = UiSupport.makeButton(this, candidate.label(), (following ? "联想词" : "选择候选词") + candidate.label(),
-                    view -> commitCandidate(candidate));
-            button.setTextSize(17);
-            button.setSingleLine(true);
-            button.setMinWidth(dp(46));
-            button.setPadding(dp(14), 0, dp(14), 0);
-            button.setTypeface(null, primary ? Typeface.BOLD : Typeface.NORMAL);
-            button.setTextColor(primary && !customBackgroundActive
-                    ? UiSupport.selectedTextColor(this) : primaryTextColor());
-            int fill = primary
-                    ? (customBackgroundActive ? 0x66000000 : UiSupport.selectedColor(this))
-                    : Color.TRANSPARENT;
-            button.setBackground(UiSupport.roundedRipple(
-                    this, fill, Color.TRANSPARENT, 0, dp(10)));
-            applyCustomShadow(button);
-            candidateStrip.addView(button, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-        }
-        if (candidates.isEmpty()) {
-            TextView empty = label("无候选", 13);
-            empty.setTextColor(secondaryTextColor());
-            empty.setPadding(dp(10), 0, dp(10), 0);
-            candidateStrip.addView(empty, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        String prefix = pinyinBuffer.length() == 0 ? "联想词" : "选择候选词";
+        int count = Math.min(CANDIDATE_LIMIT, candidates.size());
+        for (int i = 0; i < count; i++) {
+            int slot = 2 * i;
+            if (slot >= candidateCells.size()) addCandidateCell(i == 0);
+            if (i > 0) candidateStrip.addView(candidateCells.get(slot - 1));
+            Choice candidate = candidates.get(i);
+            String label = candidate.label();
+            Button button = (Button) candidateCells.get(slot);
+            button.setTag(candidate);
+            button.setText(label);
+            button.setContentDescription(prefix + label);
+            candidateStrip.addView(button);
         }
     }
 
@@ -1778,13 +1802,15 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void showCandidateMessage(String message) {
-        candidateStrip.removeAllViews();
-        updateCandidateExpandButton(false);
-        TextView msg = label(message, 13);
-        msg.setTextColor(secondaryTextColor());
-        msg.setPadding(dp(10), 0, dp(10), 0);
-        candidateStrip.addView(msg, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        if (candidateMessage == null) {
+            candidateMessage = label("", 13);
+            candidateMessage.setTextColor(secondaryTextColor());
+            candidateMessage.setPadding(dp(10), 0, dp(10), 0);
+            candidateMessage.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        }
+        candidateMessage.setText(message);
+        candidateStrip.addView(candidateMessage);
     }
 
     private void chooseFirstCandidate() {
@@ -1938,6 +1964,7 @@ public class EmojiInputMethodService extends InputMethodService {
         replyText = "";
         clipboardPanel = null;
         stopRepeatingDelete();
+        clearCandidateStrip();
         previousWord = "";
         resetSpelling();
         textMode = true;

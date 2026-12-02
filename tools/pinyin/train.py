@@ -96,6 +96,7 @@ def export(jdk, sdk, samples_path, output, *models):
     cls.mkdir(exist_ok=True)
     subprocess.run([jdk/"bin/javac", "-encoding", "UTF-8", "-cp", jar, "-d", cls,
                     SRC/"PinyinCorrection.java", SRC/"PinyinDictionary.java", SRC/"DomainLexicons.java",
+                    SRC/"PinyinGapCorrection.java", SRC/"PinyinGapRanker.java",
                     Path("tools/pinyin/CorrectionStudy.java"),
                     Path("app/src/androidTest/java/com/example/myapplication/ime/QuantizedCorrection.java")],
                    check=True)

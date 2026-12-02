@@ -42,6 +42,7 @@ final class PinyinDictionary {
 
     private final NavigableMap<String, List<Entry>> words = new TreeMap<>();
     final PinyinCorrection correction = new PinyinCorrection(words);
+    PinyinCorrection search = correction;
     volatile PinyinCorrection.Ranker ranker = (input, previous, hits) -> correction.rank(hits);
     private final Map<String, List<Entry>> initials = new HashMap<>();
     private final Set<String> syllables = new HashSet<>();
@@ -78,6 +79,7 @@ final class PinyinDictionary {
                 } catch (IOException error) {
                     Log.w("IME", "loadPairs failed type=" + error.getClass().getSimpleName());
                 }
+                PinyinGapCorrection.enable(shared, context.getAssets());
             } catch (IOException error) {
                 Log.e("IME", "loadDictionary failed type=" + error.getClass().getSimpleName());
                 shared = new PinyinDictionary(prefs);
@@ -300,10 +302,16 @@ final class PinyinDictionary {
         PinyinCorrection.Ranker model = ranker;
         if (!correct || model == null) return result;
         List<PinyinCorrection.Hit> hits = correctionHits(key, previous, personal);
-        if (hits.isEmpty()) return result;
+        applyCorrections(result, key, previous, personal, hits, model);
+        return result;
+    }
+
+    void applyCorrections(Candidates result, String key, String previous, boolean personal,
+            List<PinyinCorrection.Hit> hits, PinyinCorrection.Ranker model) {
+        if (hits.isEmpty()) return;
         if (hits.get(0).reading.startsWith(key)) {
             result.promoteCompletions(key, hits);
-            return result;
+            return;
         }
         model.rank(key, previous, hits);
         for (PinyinCorrection.Hit hit : hits) {
@@ -320,14 +328,47 @@ final class PinyinDictionary {
             result.suggestions.add(new Choice(key, hit.text, hit, false));
             if (result.suggestions.size() == 2) break;
         }
-        return result;
+    }
+
+    enum CorrectionRoute { LENGTH, INITIALS, EXACT, PREFIX, FREE }
+
+    CorrectionRoute correctionRoute(String key) {
+        if (key.length() < 4 || key.length() > 16) return CorrectionRoute.LENGTH;
+        if (initials.containsKey(key)) return CorrectionRoute.INITIALS;
+        String next = words.ceilingKey(key);
+        if (key.equals(next)) return CorrectionRoute.EXACT;
+        return next != null && next.startsWith(key) ? CorrectionRoute.PREFIX : CorrectionRoute.FREE;
     }
 
     List<PinyinCorrection.Hit> correctionHits(String key, String previous, boolean personal) {
-        if (key.length() < 4 || key.length() > 16 || initials.containsKey(key)) return Collections.emptyList();
-        String next = words.ceilingKey(key);
-        if (key.equals(next)) return Collections.emptyList();
-        return correction.shortlist(key, following(previous, personal), next != null && next.startsWith(key));
+        return correctionHits(search, correctionRoute(key), key, previous, personal);
+    }
+
+    int syllableBoundaries(String reading, String word) {
+        return syllableBoundaries(root, reading, word, 0, 0);
+    }
+
+    private static int syllableBoundaries(Node node, String reading, String word, int from, int mask) {
+        if (from == reading.length()) {
+            if (node.entries != null) {
+                for (Entry entry : node.entries) if (entry.text.equals(word)) return mask;
+            }
+            return -1;
+        }
+        List<Node> next = node.children == null ? null : node.children.get(reading.charAt(from));
+        if (next != null) for (Node child : next) {
+            if (!reading.startsWith(child.syllable, from)) continue;
+            int bits = from == 0 ? mask : mask | (1 << from);
+            int result = syllableBoundaries(child, reading, word, from + child.syllable.length(), bits);
+            if (result >= 0) return result;
+        }
+        return -1;
+    }
+
+    List<PinyinCorrection.Hit> correctionHits(PinyinCorrection search, CorrectionRoute route,
+            String key, String previous, boolean personal) {
+        if (route != CorrectionRoute.FREE && route != CorrectionRoute.PREFIX) return Collections.emptyList();
+        return search.shortlist(key, following(previous, personal), route == CorrectionRoute.PREFIX);
     }
 
     private Candidates originalChoices(String key, String previous, boolean personal) {

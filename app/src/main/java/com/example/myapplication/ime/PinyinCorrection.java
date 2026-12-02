@@ -10,23 +10,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 
-/** 在现有完整拼音索引中查一次编辑的候选，保留至多八个不同词面。 */
-final class PinyinCorrection {
+/** 从完整拼音索引中查找一次编辑可达的词面，默认保留八个不同词面。 */
+class PinyinCorrection {
     static final int LIMIT = 8;
     static final int FEATURES = 10;
     private static final String[] ROWS = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
-    private static final int SWAP = 0, EXTRA = 1, MISSING = 2, NEAR = 3, FAR = 4;
+    static final int SWAP = 0, EXTRA = 1, MISSING = 2, NEAR = 3, FAR = 4;
     private static final Comparator<Hit> ORDER = (a, b) -> {
         int c = Double.compare(b.score, a.score);
         if (c == 0) c = a.text.compareTo(b.text);
         return c == 0 ? a.reading.compareTo(b.reading) : c;
     };
-    private final NavigableMap<String, List<PinyinDictionary.Entry>> words;
+    final NavigableMap<String, List<PinyinDictionary.Entry>> words;
+    private final int limit;
     private float[] weights = {0, 1, 0, 0, 0, 2, 0, 0, 1, -2};
     float threshold = 0;
 
     PinyinCorrection(NavigableMap<String, List<PinyinDictionary.Entry>> words) {
+        this(words, LIMIT);
+    }
+
+    PinyinCorrection(NavigableMap<String, List<PinyinDictionary.Entry>> words, int limit) {
         this.words = words;
+        this.limit = limit;
     }
 
     void read(Reader input) throws IOException {
@@ -73,7 +79,7 @@ final class PinyinCorrection {
     }
 
     List<Hit> shortlist(String key, List<String> following, boolean completePrefix) {
-        ArrayList<Hit> best = new ArrayList<>(LIMIT + 1);
+        ArrayList<Hit> best = new ArrayList<>(limit + 1);
         StringBuilder edit = new StringBuilder(key);
         for (int i = completePrefix ? key.length() : 0; i <= key.length(); i++) {
             if (i < key.length()) {
@@ -115,9 +121,13 @@ final class PinyinCorrection {
             addMissing(best, key, following, 1, key.length());
             // 前缀也是正常输入。内部补字需有足够的词频或前词搭配支持。
             double minimum = strongestCompletion + 2 + Math.log(3);
-            while (!best.isEmpty() && best.get(best.size() - 1).score < minimum) best.remove(best.size() - 1);
+            pruneBelow(best, minimum);
         }
         return best;
+    }
+
+    void pruneBelow(List<Hit> best, double minimum) {
+        while (!best.isEmpty() && best.get(best.size() - 1).score < minimum) best.remove(best.size() - 1);
     }
 
     void addMissing(List<Hit> best, String key, List<String> following, int start, int end) {
@@ -135,6 +145,7 @@ final class PinyinCorrection {
 
     private void offer(List<Hit> best, StringBuilder edit, String key, int pos, int op,
             char from, char to, boolean ambiguous, List<String> following) {
+        if (!mayContain(key.length(), pos, op, from, to)) return;
         String reading = edit.toString();
         List<PinyinDictionary.Entry> entries = words.get(reading);
         if (entries == null) return;
@@ -142,19 +153,35 @@ final class PinyinCorrection {
             int next = following.indexOf(entry.text);
             float context = next < 0 ? 0 : 1f / (1 + next);
             double priority = entry.logFrequency + (op == SWAP || op == MISSING ? 2 : op == FAR ? -2 : 0) + 3 * context;
-            if (best.size() == LIMIT && priority < best.get(LIMIT - 1).score) continue;
-            Hit same = null;
-            for (Hit hit : best) if (hit.text.equals(entry.text)) { same = hit; break; }
-            if (same != null && same.score >= priority) continue;
-            if (same != null) best.remove(same);
+            if (!reserve(best, entry.text, priority)) continue;
             float[] f = {1, (float)entry.logFrequency / 12, (float)pos / key.length(),
                     (float)key.length() / 16, context, 0, 0, 0, 0, 0};
             f[5 + op] = 1;
             String feedback = ambiguous ? null : "" + op + from + to;
-            best.add(new Hit(reading, entry.text, f, feedback, priority));
-            Collections.sort(best, ORDER);
-            if (best.size() > LIMIT) best.remove(LIMIT);
+            insert(best, new Hit(reading, entry.text, f, feedback, priority));
         }
+    }
+
+    boolean mayContain(int length, int pos, int op, char from, char to) {
+        return true;
+    }
+
+    boolean reserve(List<Hit> best, String text, double priority) {
+        if (best.size() == limit && priority < best.get(limit - 1).score) return false;
+        for (int i = 0; i < best.size(); i++) {
+            Hit same = best.get(i);
+            if (!same.text.equals(text)) continue;
+            if (same.score >= priority) return false;
+            best.remove(i);
+            break;
+        }
+        return true;
+    }
+
+    void insert(List<Hit> best, Hit hit) {
+        best.add(hit);
+        sort(best);
+        if (best.size() > limit) best.remove(limit);
     }
 
     interface Ranker {
