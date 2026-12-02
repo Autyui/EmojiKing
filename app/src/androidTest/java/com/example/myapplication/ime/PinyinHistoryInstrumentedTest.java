@@ -3,6 +3,7 @@ package com.example.myapplication.ime;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -16,6 +17,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.io.InputStreamReader;
+import java.io.ByteArrayInputStream;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 
@@ -71,12 +73,12 @@ public class PinyinHistoryInstrumentedTest {
             };
             EditorInfo editor = new EditorInfo();
             editor.inputType = android.text.InputType.TYPE_CLASS_TEXT;
-            assertNull(EmojiInputMethodService.submitWord(no, editor, dict, "", choice.spelling, choice.text, choice.correction));
+            assertNull(EmojiInputMethodService.submitWord(no, editor, dict, "", choice.spelling, choice.text, choice));
             editor.imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-            EmojiInputMethodService.submitWord(yes, editor, dict, "", choice.spelling, choice.text, choice.correction);
+            EmojiInputMethodService.submitWord(yes, editor, dict, "", choice.spelling, choice.text, choice);
             assertFalse(prefs.contains(key));
             editor.imeOptions = 0;
-            EmojiInputMethodService.submitWord(yes, editor, dict, "", choice.spelling, choice.text, choice.correction);
+            EmojiInputMethodService.submitWord(yes, editor, dict, "", choice.spelling, choice.text, choice);
             PinyinDictionary reopened = load(target, prefs);
             assertEquals(1, prefs.getInt(key,0));
             assertEquals("微信", reopened.choices("weixn","",true).defaultChoice().text);
@@ -85,6 +87,72 @@ public class PinyinHistoryInstrumentedTest {
             assertNull(repeated.correction.feedback);
         } finally {
             prefs.edit().clear().commit();
+        }
+    }
+
+    @Test public void importedSuffixStaysPrivateAndSharedPublicWordsStillLearn() throws Exception {
+        DomainLexicons.Index previous = DomainLexicons.active;
+        DomainLexicons.Index pack = new DomainLexicons.Index();
+        pack.words.put("nihao", java.util.Collections.singletonList(new PinyinDictionary.Entry("你好", 100)));
+        pack.words.put("bulongguolvqi", java.util.Collections.singletonList(new PinyinDictionary.Entry("布隆过滤器", 100)));
+        SharedPreferences prefs = InstrumentationRegistry.getInstrumentation().getContext()
+                .getSharedPreferences("domain-history-test", Context.MODE_PRIVATE);
+        prefs.edit().clear().commit();
+        try {
+            PinyinDictionary dict = PinyinDictionary.read(new java.io.StringReader("你好\tni hao\t100\n"), prefs);
+            EditorInfo editor = new EditorInfo();
+            editor.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+            StringBuilder committed = new StringBuilder();
+            InputConnectionWrapper connection = new InputConnectionWrapper(null, false) {
+                @Override public boolean commitText(CharSequence value, int pos) {
+                    committed.append(value);
+                    return true;
+                }
+            };
+            DomainLexicons.active = pack;
+            PinyinDictionary.Choice shared = dict.choices("nihao", "", true).defaultChoice();
+            PinyinDictionary.Choice exact = dict.choices("bulongguolvqi", "", true).defaultChoice();
+            PinyinDictionary.Choice missing = dict.choices("bulonguolvqi", "", true).suggestions.get(0);
+            assertFalse(shared.domainOnly);
+            assertTrue(exact.domainOnly);
+            assertTrue(missing.domainOnly);
+            assertEquals("你好", EmojiInputMethodService.submitWord(connection, editor, dict, "我", "nihao", "你好", shared));
+            assertTrue(dict.following("我", true).contains("你好"));
+            DomainLexicons.active = new DomainLexicons.Index();
+            assertEquals("", EmojiInputMethodService.submitWord(connection, editor, dict,
+                    "我", "nibulonguolvqi", "你布隆过滤器", missing));
+            assertEquals("你好你布隆过滤器", committed.toString());
+            assertFalse(dict.following("我", true).contains("你布隆过滤器"));
+            assertEquals("nihao\t你好", prefs.getString("recent", ""));
+        } finally {
+            DomainLexicons.active = previous;
+            prefs.edit().clear().commit();
+        }
+    }
+
+    @Test public void lexiconValidatesWordsWeightsAndActiveLimit() throws Exception {
+        Context target = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        DomainLexicons store = DomainLexicons.get(target);
+        String name = "tsv-" + java.util.UUID.randomUUID();
+        String sample = "测试词\tce shi ci\t 20 \n\u3000\ta\t1\n词\u0001面\ta\t1\n";
+        try {
+            assertEquals("新增 1 条，重复 0 条，无效 2 行", store.importPack(name,
+                    new ByteArrayInputStream(sample.getBytes(StandardCharsets.UTF_8))));
+            DomainLexicons.Index before = DomainLexicons.active;
+            StringBuilder large = new StringBuilder();
+            for (int i = 0; i <= 60000; i++) large.append("术语").append(i).append("\ta\t1\n");
+            try {
+                store.importPack(name, new ByteArrayInputStream(large.toString().getBytes(StandardCharsets.UTF_8)));
+                org.junit.Assert.fail("超限导入应被拒绝");
+            } catch (IllegalArgumentException limit) {
+                assertTrue(limit.getMessage().contains("60000"));
+            }
+            org.junit.Assert.assertSame(before, DomainLexicons.active);
+            int count = 0;
+            for (DomainLexicons.Pack pack : store.packs()) if (pack.name.equals(name)) count = pack.count;
+            assertEquals(1, count);
+        } finally {
+            store.change(name, false, true);
         }
     }
 

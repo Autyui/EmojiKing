@@ -499,7 +499,7 @@ public final class EmojiFileStore {
     }
 
 // 方法作用：根据输入条件查询并返回匹配结果（queryDisplayName）。
-    private static String queryDisplayName(ContentResolver resolver, Uri source) {
+    public static String queryDisplayName(ContentResolver resolver, Uri source) {
         if (source == null) {
             return "未知文件";
         }

@@ -1,14 +1,22 @@
 package com.example.myapplication.ime;
 
 import static org.junit.Assert.*;
+import static androidx.test.espresso.Espresso.onView;
+import static androidx.test.espresso.assertion.ViewAssertions.matches;
+import static androidx.test.espresso.matcher.ViewMatchers.*;
 
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.content.Context;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.graphics.Rect;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.ColorDrawable;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
@@ -33,9 +41,15 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import androidx.core.graphics.ColorUtils;
+import com.example.myapplication.UiSupport;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.espresso.action.ViewActions;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.example.myapplication.MainActivity;
 import com.example.myapplication.EmojiFileStore;
@@ -101,6 +115,131 @@ public class PinyinKeyboardInstrumentedTest {
         return (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
     }
 
+    @Test public void informationPanelsKeepContrastAndScroll() {
+        String theme = InstrumentationRegistry.getArguments().getString("panelTheme");
+        Assume.assumeTrue(theme != null && android.os.Build.VERSION.SDK_INT >= 29);
+        boolean custom = theme.startsWith("custom");
+        assertEquals(theme.contains("night"), UiSupport.isNightMode(activity));
+        assertEquals(theme.endsWith("land"), UiSupport.isLandscape(activity));
+        String[] chips = {"切换中文或英文输入", "打开剪贴板", "打开回复建议", "打开数字键盘", "打开符号面板"};
+        device.runOnMainSync(() -> {
+            assertEquals(custom, imeView("自定义键盘背景") != null);
+            int previousRight = 0;
+            for (String chip : chips) {
+                View button = imeView(chip);
+                Rect visible = new Rect();
+                assertTrue(chip, button.getGlobalVisibleRect(visible));
+                assertEquals(chip, button.getWidth(), visible.width());
+                if (previousRight != 0) assertEquals(UiSupport.dp(activity, 6), visible.left - previousRight);
+                previousRight = visible.right;
+            }
+        });
+        ClipboardHistory history = ClipboardHistory.get(activity);
+        Assume.assumeTrue(history.entries().isEmpty() && history.enabledSince() == 0);
+        android.content.SharedPreferences prefs = ReplyActivity.settings(activity);
+        String url = prefs.getString("url", ""), token = prefs.getString("token", "");
+        try {
+            ArrayList<String> clips = new ArrayList<>();
+            for (int i = 0; i < 20; ++i) clips.add("滚动条目" + i);
+            history.record(clips);
+            click("打开剪贴板");
+            find("滚动条目19");
+            device.runOnMainSync(() -> {
+                View root = imeView("清空剪贴板历史").getRootView();
+                TextView first = panelText(root, "滚动条目19");
+                ListView list = ancestor(first, ListView.class);
+                assertPanelColors(theme, "剪贴板", panelText(root, "最近 100 条 · 点按粘贴，长按编辑"), "清空剪贴板历史");
+                assertTrue(list.canScrollVertically(1));
+                list.setSelection(list.getCount() - 1);
+            });
+            find("滚动条目0");
+            click("返回文字键盘");
+
+            String reference = "滚动验证" + android.text.TextUtils.join("", java.util.Collections.nCopies(50, "用于检查长参考片段换行。"));
+            setText(reference);
+            device.runOnMainSync(editor::selectAll);
+            prefs.edit().putString("url", "http://127.0.0.1:8765/replies").putString("token", "device-test").commit();
+            click("打开回复建议");
+            String last = "建议三。" + android.text.TextUtils.join("", java.util.Collections.nCopies(12, "这是一条用于验证换行的回复。"));
+            View[] result = new View[1];
+            for (int attempt = 0; attempt < 2; attempt++) {
+                device.runOnMainSync(() -> {
+                    View generate = imeView("生成回复建议");
+                    assertTrue(generate.isEnabled());
+                    generate.performClick();
+                    assertFalse(generate.isEnabled());
+                    assertNull("重新生成时清除已有草稿", imeView(last));
+                });
+                long deadline = SystemClock.uptimeMillis() + 5000;
+                do {
+                    device.runOnMainSync(() -> result[0] = imeView(last));
+                    if (result[0] == null) SystemClock.sleep(40);
+                } while (result[0] == null && SystemClock.uptimeMillis() < deadline);
+                assertNotNull("合成服务第三条回复", result[0]);
+            }
+            device.runOnMainSync(() -> {
+                assertEquals(3, ((LinearLayout) result[0].getParent()).getChildCount());
+                View root = result[0].getRootView();
+                TextView preview = panelText(root, reference);
+                assertEquals(4, preview.getLayout().getLineCount());
+                assertPanelColors(theme, "回复建议", panelText(root, "选择一条填入输入框"), "生成回复建议");
+                ScrollView scroll = ancestor(result[0], ScrollView.class);
+                assertTrue(scroll.canScrollVertically(1));
+                View generate = imeView("生成回复建议");
+                Rect before = new Rect(), after = new Rect();
+                assertTrue(generate.getGlobalVisibleRect(before));
+                scroll.scrollTo(0, scroll.getChildAt(0).getHeight());
+                assertTrue(scroll.getScrollY() > 0);
+                assertTrue(result[0].getGlobalVisibleRect(after));
+                assertTrue(generate.getGlobalVisibleRect(after));
+                assertEquals(before, after);
+            });
+            click("取消回复建议");
+            device.runOnMainSync(() -> assertEquals(custom, imeView("自定义键盘背景") != null));
+        } finally {
+            history.clear();
+            prefs.edit().putString("url", url).putString("token", token).commit();
+        }
+    }
+
+    private static <T extends View> T ancestor(View child, Class<T> type) {
+        while (!type.isInstance(child)) child = (View) child.getParent();
+        return type.cast(child);
+    }
+
+    private static TextView panelText(View root, String text) {
+        ArrayList<View> matches = new ArrayList<>();
+        root.findViewsWithText(matches, text, View.FIND_VIEWS_WITH_TEXT);
+        for (View view : matches) {
+            if (view instanceof TextView && text.contentEquals(((TextView) view).getText())) return (TextView) view;
+        }
+        throw new AssertionError(text);
+    }
+
+    private void assertPanelColors(String theme, String title, TextView hint, String action) {
+        assertNull(imeView("自定义键盘背景"));
+        TextView hide = (TextView) imeView("收起键盘");
+        View toolbar = (View) hide.getParent().getParent();
+        int bar = ((ColorDrawable) toolbar.getBackground()).getColor();
+        int surface = ((ColorDrawable) ((View) toolbar.getParent()).getBackground()).getColor();
+        assertEquals(UiSupport.toolbarColor(activity), bar);
+        assertEquals(UiSupport.imeSurfaceColor(activity), surface);
+        double toolbarContrast = ColorUtils.calculateContrast(hide.getCurrentTextColor(), bar);
+        double hintContrast = ColorUtils.calculateContrast(hint.getCurrentTextColor(), surface);
+        TextView button = (TextView) imeView(action);
+        Bitmap sample = Bitmap.createBitmap(button.getWidth(), button.getHeight(), Bitmap.Config.ARGB_8888);
+        button.getBackground().draw(new Canvas(sample));
+        double buttonContrast = Double.MAX_VALUE;
+        for (int i = 2; i <= 8; i++) {
+            int color = sample.getPixel(sample.getWidth() * i / 10, sample.getHeight() * i / 10);
+            buttonContrast = Math.min(buttonContrast, ColorUtils.calculateContrast(button.getCurrentTextColor(), color));
+        }
+        sample.recycle();
+        Log.i("PanelContrast", String.format(java.util.Locale.ROOT, "%s %s toolbar=%.2f hint=%.2f action=%.2f",
+                theme, title, toolbarContrast, hintContrast, buttonContrast));
+        assertTrue(toolbarContrast >= 4.5 && hintContrast >= 4.5 && buttonContrast >= 4.5);
+    }
+
     @Test public void measureColdKeyboardAndFirstWord() {
         Assume.assumeTrue(InstrumentationRegistry.getArguments().containsKey("cold"));
         long start = SystemClock.elapsedRealtime();
@@ -148,6 +287,9 @@ public class PinyinKeyboardInstrumentedTest {
     }
 
     private long lastKeyToDraw(String prefix, char letter, String expected) throws Exception {
+        setText("");
+        device.runOnMainSync(() -> keyboard().restartInput(editor));
+        ui.waitForIdle(200, 3000);
         final CountDownLatch frame = new CountDownLatch(1);
         long[] drawn = {0};
         int[] xy = new int[2];
@@ -322,6 +464,7 @@ public class PinyinKeyboardInstrumentedTest {
             if (root == null) continue;
             for (AccessibilityNodeInfo node : root.findAccessibilityNodeInfosByText(description)) {
                 CharSequence name = node.getContentDescription();
+                if (name == null) name = node.getText();
                 if (name != null && (description.contentEquals(name) || name.toString().startsWith(description + "，"))) return node;
             }
         }
@@ -345,6 +488,110 @@ public class PinyinKeyboardInstrumentedTest {
 
     private void type(String pinyin) {
         for (int i = 0; i < pinyin.length(); i++) click("输入字母" + pinyin.charAt(i));
+    }
+
+    @Test public void importedPackControlsExactAndMissingCandidates() throws Exception {
+        DomainLexicons store = DomainLexicons.get(activity);
+        String pack = "instrumented-IT-example";
+        Assume.assumeTrue(store.packs().isEmpty());
+        PinyinDictionary dictionary = PinyinDictionary.load(activity);
+        System.gc(); SystemClock.sleep(150);
+        long before = Debug.getPss();
+        try {
+            long start = System.nanoTime();
+            try (java.io.InputStream input = activity.getAssets().open("IT-example.tsv")) {
+                assertEquals("新增 19 条，重复 0 条，无效 0 行",store.importPack(pack,input));
+            }
+            long micros = (System.nanoTime()-start)/1000;
+            System.gc(); SystemClock.sleep(150);
+            Log.i("LexiconBench","terms=19 importUs="+micros+" beforeKiB="+before+" activeKiB="+Debug.getPss());
+            String rows = "布隆过滤器\tbu long guo lv qi\t200\n坏行\txxxxx\t1\n";
+            assertEquals("新增 0 条，重复 1 条，无效 1 行",store.importPack(pack,
+                    new java.io.ByteArrayInputStream(rows.getBytes(StandardCharsets.UTF_8))));
+            String key = "bulongguolvqi", missing = "bulonguolvqi", word = "布隆过滤器";
+            assertEquals(word,dictionary.choices(key,"",true).defaultChoice().text);
+            assertFalse(dictionary.choices(key,"",false).groups.get(key).contains(word));
+            type(missing);
+            click("选择候选词布隆过滤器 · bulongguolvqi");
+            expect(word);
+            store.change(pack,false,false);
+            assertFalse(dictionary.choices(key,"",true).groups.get(key).contains(word));
+            store.change(pack,true,false);
+            assertEquals(word,dictionary.choices(key,"",true).defaultChoice().text);
+        } finally { store.change(pack,false,true); }
+        assertTrue(store.packs().isEmpty());
+    }
+
+    @Test public void replyServicePreviewsInsertsAndDiscardsOnFocusChange() throws Exception {
+        Assume.assumeTrue("需要本地合成服务",InstrumentationRegistry.getArguments().containsKey("replyFixture"));
+        android.content.SharedPreferences prefs = ReplyActivity.settings(activity);
+        String oldUrl=prefs.getString("url",""), oldToken=prefs.getString("token","");
+        try {
+            prefs.edit().putString("url","http://127.0.0.1:8765/replies").putString("token","device-test").commit();
+            setText("明天有空吗？");
+            device.runOnMainSync(() -> editor.selectAll());
+            click("打开回复建议");
+            find("明天有空吗？");
+            saveReplyDraft("修改后的片段");
+            device.runOnMainSync(() -> keyboard().restartInput(editor));
+            ui.waitForIdle(200, 2000);
+            click("打开回复建议");
+            find("修改后的片段");
+            click("生成回复建议");
+            click("按修改后的内容回复。");
+            expect("按修改后的内容回复。");
+            setText("慢请求");
+            device.runOnMainSync(() -> editor.selectAll());
+            click("打开回复建议");
+            click("生成回复建议");
+            hideAndReopenIn(other);
+            SystemClock.sleep(2100);
+            assertNull(lookup("明天上午可以。"));
+            device.runOnMainSync(() -> assertEquals("",other.getText().toString()));
+        } finally { prefs.edit().putString("url",oldUrl).putString("token",oldToken).commit(); }
+    }
+
+    private void saveReplyDraft(String text) throws Exception {
+        Instrumentation.ActivityMonitor monitor = device.addMonitor(ReplyActivity.class.getName(), null, false);
+        try {
+            click("修改参考文字");
+            Activity editing = device.waitForMonitorWithTimeout(monitor, 4000);
+            assertNotNull(editing);
+            device.runOnMainSync(() -> {
+                ((EditText) editing.findViewById(android.R.id.edit)).setText(text);
+                ArrayList<View> save = new ArrayList<>();
+                editing.getWindow().getDecorView().findViewsWithText(save, "使用这段文字", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+                save.get(0).performClick();
+            });
+            long deadline = SystemClock.uptimeMillis() + 4000;
+            while ((!editing.isDestroyed() || !activity.hasWindowFocus()) && SystemClock.uptimeMillis() < deadline) {
+                SystemClock.sleep(40);
+            }
+            device.runOnMainSync(() -> keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT));
+            find("输入字母q");
+            ui.waitForIdle(200, 2000);
+        } finally {
+            device.removeMonitor(monitor);
+        }
+    }
+
+    @Test public void editedReplyDoesNotCrossFieldsWithSameId() throws Exception {
+        assertEquals(View.NO_ID, editor.getId());
+        assertEquals(editor.getId(), other.getId());
+        setText("第一个输入框");
+        device.runOnMainSync(() -> editor.selectAll());
+        click("打开回复建议");
+        saveReplyDraft("只属于第一个输入框的草稿");
+        device.runOnMainSync(() -> {
+            other.requestFocus();
+            other.setText("第二个输入框");
+            other.selectAll();
+            keyboard().showSoftInput(other, InputMethodManager.SHOW_IMPLICIT);
+        });
+        ui.waitForIdle(200, 2000);
+        click("打开回复建议");
+        find("第二个输入框");
+        assertNull(lookup("只属于第一个输入框的草稿"));
     }
 
     private void word(String pinyin, String expected) {
@@ -443,7 +690,7 @@ public class PinyinKeyboardInstrumentedTest {
         click("输入2");
         expect("12");
         hideAndReopenIn(other);
-        for (String panel : new String[]{"打开符号面板", "切换到表情图库"}) {
+        for (String panel : new String[]{"打开符号面板", "切换到表情图库", "打开剪贴板"}) {
             click(panel);
             find("返回文字键盘");
             hideAndReopenIn(other);
@@ -451,6 +698,148 @@ public class PinyinKeyboardInstrumentedTest {
         word("nihao", "你好");
         device.runOnMainSync(() -> assertEquals("你好", other.getText().toString()));
         expect("12");
+    }
+
+    @Test public void clipboardCapturesEditsPastesAndClearsLocalHistory() throws Exception {
+        Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 24);
+        ClipboardHistory history = ClipboardHistory.get(activity);
+        Assume.assumeTrue("需要空的测试剪贴板历史", history.enabledSince() == 0 && history.entries().isEmpty());
+        ClipboardManager system = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+        ClipData before = system.getPrimaryClip();
+        Instrumentation.ActivityMonitor monitor = device.addMonitor(ClipboardEditActivity.class.getName(), null, false);
+        try {
+            click("打开剪贴板");
+            system.setPrimaryClip(ClipData.newPlainText("", "关闭收录时复制"));
+            click("自动收录复制文本");
+            ClipData batch = ClipData.newPlainText("", "将被淘汰");
+            for (int i = 1; i <= 100; i++) batch.addItem(new ClipData.Item("测试剪贴" + i));
+            system.setPrimaryClip(batch);
+            find("测试剪贴100");
+            assertEquals(100, history.entries().size());
+            assertEquals("测试剪贴1", history.entries().get(99).preview);
+            system.setPrimaryClip(ClipData.newPlainText("", "测试剪贴88"));
+            long orderDeadline = SystemClock.uptimeMillis() + 3000;
+            while (!"测试剪贴88".equals(history.entries().get(0).preview)
+                    && SystemClock.uptimeMillis() < orderDeadline) SystemClock.sleep(30);
+            assertEquals("测试剪贴88", history.entries().get(0).preview);
+            assertEquals(100, history.entries().size());
+            ClipData secret = ClipData.newPlainText("", "不应保存");
+            android.os.PersistableBundle flags = new android.os.PersistableBundle();
+            flags.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            secret.getDescription().setExtras(flags);
+            system.setPrimaryClip(secret);
+            assertTrue(find("测试剪贴100").performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK));
+            Activity editing = device.waitForMonitorWithTimeout(monitor, 4000);
+            assertNotNull("长按打开单条编辑", editing);
+            EditText field = editing.findViewById(android.R.id.edit);
+            long deadline = SystemClock.uptimeMillis() + 3000;
+            while (!field.isEnabled() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(30);
+            device.runOnMainSync(() -> {
+                assertEquals("测试剪贴100", field.getText().toString());
+                field.setText("已修改\n保留换行");
+                ArrayList<View> save = new ArrayList<>();
+                editing.getWindow().getDecorView().findViewsWithText(save, "保存剪贴内容", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+                save.get(0).performClick();
+            });
+            deadline = SystemClock.uptimeMillis() + 4000;
+            while ((!editing.isDestroyed() || !activity.hasWindowFocus()) && SystemClock.uptimeMillis() < deadline) {
+                SystemClock.sleep(40);
+            }
+            assertTrue(activity.hasWindowFocus());
+            device.runOnMainSync(() -> keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT));
+            find("输入字母q");
+            ui.waitForIdle(200, 2000);
+            click("打开剪贴板");
+            assertEquals("已修改\n保留换行", history.entries().get(1).preview);
+            click("已修改\n保留换行");
+            expect("已修改\n保留换行");
+            click("打开剪贴板");
+            click("清空剪贴板历史");
+            click("取消清空");
+            find("已修改\n保留换行");
+            click("清空剪贴板历史");
+            click("确认清空历史");
+            find("自动收录复制文本");
+            assertTrue(history.entries().isEmpty());
+            assertEquals("不应保存", system.getPrimaryClip().getItemAt(0).getText());
+            click("自动收录复制文本");
+            click("返回文字键盘");
+            inputMode(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, 0);
+            assertNull(lookup("打开剪贴板"));
+        } finally {
+            device.removeMonitor(monitor);
+            history.setEnabled(false);
+            if (before != null) system.setPrimaryClip(before);
+            else if (android.os.Build.VERSION.SDK_INT >= 28) system.clearPrimaryClip();
+            history.clear();
+        }
+    }
+
+    @Test public void clipboardWriteFailuresRestoreControlsAndAllowRetry() throws Exception {
+        ClipboardHistory history = ClipboardHistory.get(activity);
+        Assume.assumeTrue(history.enabledSince() == 0 && history.entries().isEmpty());
+        history.record(java.util.Collections.singletonList("待编辑样例"));
+        long id = history.entries().get(0).id;
+        android.database.sqlite.SQLiteDatabase db = history.getWritableDatabase();
+        Instrumentation.ActivityMonitor monitor = device.addMonitor(ClipboardEditActivity.class.getName(), null, false);
+        Activity opened = null;
+        try {
+            db.execSQL("CREATE TEMP TRIGGER reject_test_edit BEFORE UPDATE ON clips WHEN OLD.id=" + id
+                    + " BEGIN SELECT RAISE(ABORT, 'test'); END");
+            click("打开剪贴板");
+            assertTrue(find("待编辑样例").performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK));
+            Activity editing = device.waitForMonitorWithTimeout(monitor, 4000);
+            opened = editing;
+            assertNotNull(editing);
+            awaitClipboardWork(history);
+            EditText field = editing.findViewById(android.R.id.edit);
+            ArrayList<View> save = new ArrayList<>();
+            device.runOnMainSync(() -> {
+                editing.getWindow().getDecorView().findViewsWithText(save, "保存剪贴内容", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+                field.setText("可重试样例");
+                save.get(0).performClick();
+                assertFalse(save.get(0).isEnabled());
+            });
+            awaitClipboardWork(history);
+            device.runOnMainSync(() -> {
+                assertFalse(editing.isFinishing());
+                assertTrue(field.isEnabled());
+                assertTrue(save.get(0).isEnabled());
+                assertEquals("可重试样例", field.getText().toString());
+            });
+            assertEquals("待编辑样例", history.text(id));
+            db.execSQL("DROP TRIGGER reject_test_edit");
+            device.runOnMainSync(() -> save.get(0).performClick());
+            awaitClipboardWork(history);
+            assertEquals("可重试样例", history.text(id));
+            long until = SystemClock.uptimeMillis() + 4000;
+            while (!activity.hasWindowFocus() && SystemClock.uptimeMillis() < until) SystemClock.sleep(30);
+            device.runOnMainSync(() -> keyboard().showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT));
+            click("打开剪贴板");
+            db.execSQL("CREATE TEMP TRIGGER reject_test_clear BEFORE DELETE ON clips WHEN OLD.id=" + id
+                    + " BEGIN SELECT RAISE(ABORT, 'test'); END");
+            click("清空剪贴板历史");
+            click("确认清空历史");
+            find("自动收录复制文本");
+            assertEquals("可重试样例", history.text(id));
+            db.execSQL("DROP TRIGGER reject_test_clear");
+            click("清空剪贴板历史");
+            click("确认清空历史");
+            find("暂无剪贴记录");
+            assertTrue(history.entries().isEmpty());
+        } finally {
+            device.removeMonitor(monitor);
+            db.execSQL("DROP TRIGGER IF EXISTS reject_test_edit");
+            db.execSQL("DROP TRIGGER IF EXISTS reject_test_clear");
+            db.delete("clips", "id=?", new String[]{Long.toString(id)});
+            if (opened != null && !opened.isDestroyed()) device.runOnMainSync(opened::finish);
+        }
+    }
+
+    private void awaitClipboardWork(ClipboardHistory history) throws InterruptedException {
+        CountDownLatch idle = new CountDownLatch(1);
+        history.submit("clipboardTestIdle", () -> true, value -> idle.countDown(), () -> fail("剪贴板队列未恢复"));
+        assertTrue(idle.await(4, TimeUnit.SECONDS));
     }
 
     /** 由屏幕上的字形边界生成实际点击坐标，包含横向滚动和音节分隔符。 */
@@ -848,5 +1237,65 @@ public class PinyinKeyboardInstrumentedTest {
             other.requestFocus();
         }));
         device.runOnMainSync(() -> assertEquals("保留", other.getText().toString()));
+    }
+    @Test public void settingsPagesKeepValidationAndSaveReachable() {
+        Context context = device.getTargetContext();
+        android.content.SharedPreferences prefs = ReplyActivity.settings(context);
+        String oldUrl = prefs.getString("url", null);
+        String oldToken = prefs.getString("token", null);
+        Activity gallery = device.startActivitySync(new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK));
+        Instrumentation.ActivityMonitor settings = device.addMonitor(ReplyActivity.class.getName(), null, false);
+        try {
+            onView(withContentDescription("图库与输入法设置")).perform(ViewActions.click());
+            for (String group : new String[]{"输入法与扩展", "键盘外观", "图库与诊断"}) {
+                onView(withText(group)).check(matches(withEffectiveVisibility(Visibility.VISIBLE)));
+            }
+            onView(withText("领域词库")).perform(ViewActions.scrollTo(), ViewActions.click());
+            onView(withContentDescription("从文件导入 TSV")).check(matches(isClickable()));
+            onView(withContentDescription("导入 IT 示例")).check(matches(isClickable()));
+            onView(withContentDescription("返回")).perform(ViewActions.click());
+            onView(withContentDescription("图库与输入法设置")).perform(ViewActions.click());
+            onView(withText("回复建议服务")).perform(ViewActions.scrollTo(), ViewActions.click());
+            Activity config = device.waitForMonitorWithTimeout(settings, 4000);
+            assertNotNull(config);
+
+            onView(withHint("自有服务访问令牌")).perform(ViewActions.scrollTo(), ViewActions.replaceText(""));
+            onView(withId(android.R.id.edit)).perform(ViewActions.scrollTo(), ViewActions.click(),
+                    ViewActions.replaceText("invalid"));
+            find("收起键盘");
+            onView(withContentDescription("保存回复建议服务")).perform(ViewActions.scrollTo())
+                    .check(matches(isCompletelyDisplayed())).perform(ViewActions.click());
+            onView(withId(android.R.id.edit)).check(matches(hasErrorText("请输入有效的 HTTPS 服务地址，以 /replies 结尾")));
+
+            onView(withId(android.R.id.edit)).perform(ViewActions.scrollTo(), ViewActions.click(),
+                    ViewActions.clearText(), ViewActions.typeText("https://example.invalid/replies"));
+            onView(withContentDescription("保存回复建议服务")).perform(ViewActions.scrollTo(), ViewActions.click());
+            onView(withHint("自有服务访问令牌")).check(matches(hasErrorText("请输入访问令牌")));
+            onView(withHint("自有服务访问令牌")).perform(ViewActions.scrollTo(), ViewActions.click(),
+                    ViewActions.typeText("fixture-token"));
+            onView(withContentDescription("显示访问令牌")).perform(ViewActions.scrollTo(), ViewActions.click());
+            onView(withContentDescription("隐藏访问令牌")).check(matches(isDisplayed()));
+            onView(withContentDescription("保存回复建议服务")).perform(ViewActions.scrollTo(), ViewActions.click());
+            long deadline = SystemClock.uptimeMillis() + 4000;
+            while (!config.isDestroyed() && SystemClock.uptimeMillis() < deadline) SystemClock.sleep(30);
+            onView(withContentDescription("图库与输入法设置")).check(matches(isDisplayed()));
+            assertEquals("https://example.invalid/replies", prefs.getString("url", ""));
+            assertEquals("fixture-token", prefs.getString("token", ""));
+        } finally {
+            device.removeMonitor(settings);
+            device.runOnMainSync(gallery::finishAndRemoveTask);
+            assertTrue(prefs.edit().putString("url", oldUrl).putString("token", oldToken).commit());
+        }
+
+        android.os.ResultReceiver sink = new android.os.ResultReceiver(null);
+        Activity editing = device.startActivitySync(new Intent(context, ReplyActivity.class)
+                .putExtra("edited", sink).putExtra("draft", "　 ").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        try {
+            onView(withContentDescription("使用这段文字")).perform(ViewActions.scrollTo(), ViewActions.click());
+            onView(withId(android.R.id.edit)).check(matches(hasErrorText("请输入有效的参考文字")));
+        } finally {
+            device.runOnMainSync(editing::finish);
+        }
     }
 }

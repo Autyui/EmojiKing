@@ -5,14 +5,18 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <exclude domain="sharedpref" path="reply_service.xml" />
         <exclude domain="file" path="keyboard-theme/" />
         <exclude domain="sharedpref" path="pinyin_usage.xml" />
+        <exclude domain="sharedpref" path="ime_clipboard.xml" />
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>
         -->
     </cloud-backup>
     <device-transfer>
+        <exclude domain="sharedpref" path="reply_service.xml" />
         <exclude domain="sharedpref" path="pinyin_usage.xml" />
+        <exclude domain="sharedpref" path="ime_clipboard.xml" />
     </device-transfer>
 </data-extraction-rules>

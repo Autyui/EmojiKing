@@ -1,5 +1,8 @@
 package com.example.myapplication;
 
+import android.animation.ObjectAnimator;
+import android.animation.StateListAnimator;
+import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.res.ColorStateList;
@@ -13,9 +16,12 @@ import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.text.TextUtils;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -117,7 +123,7 @@ public final class UiSupport {
     }
 
     public static int secondaryTextColor(Context context) {
-        return isNightMode(context) ? 0xff94a3b8 : 0xff64748b;
+        return isNightMode(context) ? 0xff94a3b8 : 0xff526275;
     }
 
     public static GradientDrawable roundedRect(
@@ -229,6 +235,86 @@ public final class UiSupport {
         return divider;
     }
 
+    public static View buildTopBar(Activity activity, String title, Runnable onBack) {
+        return buildTopBar(activity, title, "返回", onBack, null);
+    }
+
+    static View buildTopBar(Activity activity, String title, String backDescription,
+            Runnable onBack, View endAction) {
+        LinearLayout header = new LinearLayout(activity);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(toolbarColor(activity));
+        FrameLayout bar = new FrameLayout(activity);
+        header.addView(bar, new LinearLayout.LayoutParams(-1, dp(activity, 52)));
+        TextView heading = makeLabel(activity, title, 17, primaryTextColor(activity), Gravity.CENTER);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setSingleLine();
+        heading.setEllipsize(TextUtils.TruncateAt.END);
+        int side = dp(activity, 74);
+        heading.setPadding(side, 0, side, 0);
+        bar.addView(heading, new FrameLayout.LayoutParams(-1, -1));
+        Button back = makeButton(activity, "← 返回", backDescription, v -> onBack.run());
+        styleSecondaryButton(activity, back);
+        back.setTextSize(13);
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, dp(activity, 34),
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        params.setMarginStart(dp(activity, 10));
+        bar.addView(back, params);
+        if (endAction != null) {
+            FrameLayout.LayoutParams end = new FrameLayout.LayoutParams(-2, dp(activity, 34),
+                    Gravity.END | Gravity.CENTER_VERTICAL);
+            end.setMarginEnd(dp(activity, 10));
+            bar.addView(endAction, end);
+        }
+        header.addView(makeDivider(activity), new LinearLayout.LayoutParams(-1, dp(activity, 1)));
+        return header;
+    }
+
+    private static void styleButton(Button button, Drawable background, int color, int typeface) {
+        button.setBackgroundTintList(null);
+        button.setBackground(background);
+        button.setTextColor(color);
+        button.setTypeface(null, typeface);
+        StateListAnimator states = new StateListAnimator();
+        states.addState(new int[]{-android.R.attr.state_enabled},
+                ObjectAnimator.ofFloat(button, View.ALPHA, 0.45f).setDuration(0));
+        states.addState(new int[0], ObjectAnimator.ofFloat(button, View.ALPHA, 1f).setDuration(0));
+        button.setStateListAnimator(states);
+    }
+
+    public static void stylePrimaryButton(Context context, Button button) {
+        int start = isNightMode(context) ? 0xff326ed4 : accentColor(context);
+        styleButton(button, gradientRipple(context, start, accentEndColor(context),
+                dp(context, 18)), Color.WHITE, Typeface.BOLD);
+    }
+
+    public static void styleSecondaryButton(Context context, Button button) {
+        styleButton(button, roundedRipple(context, subtleFillColor(context), dividerColor(context),
+                dp(context, 1), dp(context, 18)), primaryTextColor(context), Typeface.NORMAL);
+    }
+
+    public static void styleDangerButton(Context context, Button button) {
+        styleButton(button, roundedRipple(context, dangerSurfaceColor(context), Color.TRANSPARENT,
+                0, dp(context, 18)), dangerTextColor(context), Typeface.BOLD);
+    }
+
+    public static void styleCard(Context context, View card) {
+        card.setBackground(roundedRect(cardColor(context), dividerColor(context),
+                dp(context, 1), dp(context, 14)));
+        int pad = dp(context, 14);
+        card.setPadding(pad, pad, pad, pad);
+    }
+
+    public static void styleInputField(Context context, EditText field) {
+        field.setBackgroundTintList(null);
+        field.setBackground(roundedRect(subtleFillColor(context), dividerColor(context),
+                dp(context, 1), dp(context, 12)));
+        int pad = dp(context, 12);
+        field.setPadding(pad, pad, pad, pad);
+        field.setTextColor(primaryTextColor(context));
+        field.setHintTextColor(secondaryTextColor(context));
+    }
+
     public static void stylePillTab(
             Context context,
             Button button,
@@ -282,7 +368,8 @@ public final class UiSupport {
                     || cause instanceof SSLException) {
                 return "网络失败";
             }
-            if (cause instanceof JsonParseException || cause instanceof ProtocolException) {
+            if (cause instanceof JsonParseException || cause instanceof org.json.JSONException
+                    || cause instanceof ProtocolException || cause instanceof java.nio.charset.CharacterCodingException) {
                 return "协议不符";
             }
             if (cause instanceof ActivityNotFoundException) {
@@ -295,7 +382,8 @@ public final class UiSupport {
                 return "业务限制";
             }
         }
-        return error instanceof IOException ? "读写失败" : "业务限制";
+        return error instanceof IOException || error instanceof android.database.sqlite.SQLiteException
+                ? "读写失败" : "业务限制";
     }
 
     public static void logFailure(

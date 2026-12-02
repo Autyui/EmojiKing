@@ -1056,14 +1056,7 @@ public class MainActivity extends AppCompatActivity {
                 .show();
     }
 
-    private void showImageSources(boolean background) {
-        EmojiCatalog.Pack pack = selectedPack();
-        if (!background && pack == null) {
-            UiSupport.toast(this, "请先添加并选择一个表情包");
-            return;
-        }
-        String packId = background ? null : pack.getId();
-        BottomSheetDialog sheet = new BottomSheetDialog(this);
+    private LinearLayout sheetContent(BottomSheetDialog sheet, String heading) {
         ScrollView scroll = new ScrollView(this);
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
@@ -1076,9 +1069,24 @@ public class MainActivity extends AppCompatActivity {
         handleParams.gravity = Gravity.CENTER_HORIZONTAL;
         handleParams.bottomMargin = dp(14);
         panel.addView(handle, handleParams);
-        TextView title = UiSupport.makeLabel(this, background ? "选择键盘背景" : "添加图片", 22, UiSupport.primaryTextColor(this), Gravity.START);
+        TextView title = UiSupport.makeLabel(this, heading, 22, UiSupport.primaryTextColor(this), Gravity.START);
         title.setTypeface(null, Typeface.BOLD);
         panel.addView(title);
+        sheet.setContentView(scroll);
+        ((View) scroll.getParent()).setBackgroundColor(Color.TRANSPARENT);
+        sheet.getBehavior().setState(com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
+        return panel;
+    }
+
+    private void showImageSources(boolean background) {
+        EmojiCatalog.Pack pack = selectedPack();
+        if (!background && pack == null) {
+            UiSupport.toast(this, "请先添加并选择一个表情包");
+            return;
+        }
+        String packId = background ? null : pack.getId();
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout panel = sheetContent(sheet, background ? "选择键盘背景" : "添加图片");
         TextView destination = UiSupport.makeLabel(this, background ? "选择一张图片作为键盘背景" : "添加到 · " + pack.getName(), 14,
                 UiSupport.secondaryTextColor(this), Gravity.START);
         destination.setSingleLine();
@@ -1086,14 +1094,12 @@ public class MainActivity extends AppCompatActivity {
         destination.setPadding(0, dp(3), 0, dp(14));
         panel.addView(destination);
 
-        addSourceRow(panel, sheet, "手机相册", background ? "按照片或相册选择" : "按照片或相册多选", android.R.drawable.ic_menu_gallery,
+        addSheetRow(panel, sheet, "手机相册", background ? "按照片或相册选择" : "按照片或相册多选", android.R.drawable.ic_menu_gallery,
                 true, () -> openAlbum(packId));
-        TextView locations = UiSupport.makeLabel(this, "常用位置", 13, UiSupport.secondaryTextColor(this), Gravity.START);
-        locations.setPadding(dp(4), dp(16), 0, dp(3));
-        panel.addView(locations);
-        addSourceRow(panel, sheet, "QQ 图片", "Pictures/QQ", android.R.drawable.ic_menu_gallery,
+        addSheetSection(panel, "常用位置");
+        addSheetRow(panel, sheet, "QQ 图片", "Pictures/QQ", android.R.drawable.ic_menu_gallery,
                 false, () -> openDocuments(packId, "Pictures/QQ"));
-        addSourceRow(panel, sheet, "相机照片", "DCIM/Camera", android.R.drawable.ic_menu_camera,
+        addSheetRow(panel, sheet, "相机照片", "DCIM/Camera", android.R.drawable.ic_menu_camera,
                 false, () -> openDocuments(packId, "DCIM/Camera"));
         panel.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(-1, dp(1)));
         LinearLayout actions = new LinearLayout(this);
@@ -1109,13 +1115,16 @@ public class MainActivity extends AppCompatActivity {
             actions.addView(button, params);
         }
         panel.addView(actions);
-        sheet.setContentView(scroll);
-        ((View) scroll.getParent()).setBackgroundColor(Color.TRANSPARENT);
-        sheet.getBehavior().setState(com.google.android.material.bottomsheet.BottomSheetBehavior.STATE_EXPANDED);
         sheet.show();
     }
 
-    private void addSourceRow(LinearLayout panel, BottomSheetDialog sheet, String name, String detail,
+    private void addSheetSection(LinearLayout panel, String name) {
+        TextView heading = UiSupport.makeLabel(this, name, 13, UiSupport.secondaryTextColor(this), Gravity.START);
+        heading.setPadding(dp(4), dp(16), 0, dp(3));
+        panel.addView(heading);
+    }
+
+    private void addSheetRow(LinearLayout panel, BottomSheetDialog sheet, String name, String detail,
             int icon, boolean featured, Runnable open) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1307,38 +1316,30 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void showSettings() {
-        new AlertDialog.Builder(this)
-                .setTitle("设置与导入")
-                .setItems(new String[]{
-                        "选择键盘背景",
-                        "恢复默认键盘背景",
-                        "添加图片",
-                        "打开系统输入法设置",
-                        "弹出输入法选择器",
-                        "应用内接收诊断",
-                        "云端"
-                }, (dialog, which) -> {
-                    if (which == 0) {
-                        showImageSources(true);
-                    } else if (which == 1) {
-                        clearKeyboardBackground();
-                    } else if (which == 2) {
-                        showImageSources(false);
-                    } else if (which == 3) {
-                        startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS));
-                    } else if (which == 4) {
-                        InputMethodManager manager = (InputMethodManager)
-                                getSystemService(INPUT_METHOD_SERVICE);
-                        if (manager != null) {
-                            manager.showInputMethodPicker();
-                        }
-                    } else if (which == 5) {
-                        showReceiveDiagnostics();
-                    } else {
-                        startActivity(new Intent(this, CloudActivity.class));
-                    }
-                })
-                .show();
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout panel = sheetContent(sheet, "设置与工具");
+        addSheetSection(panel, "输入法与扩展");
+        addSheetRow(panel, sheet, "领域词库", "导入和管理本地专业词汇", android.R.drawable.ic_menu_agenda,
+                false, () -> startActivity(new Intent(this, com.example.myapplication.ime.LexiconActivity.class)));
+        addSheetRow(panel, sheet, "回复建议服务", "配置个人 HTTPS 回复草稿服务", android.R.drawable.ic_menu_edit,
+                false, () -> startActivity(new Intent(this, com.example.myapplication.ime.ReplyActivity.class)));
+        addSheetRow(panel, sheet, "打开系统输入法设置", "管理已启用的键盘", android.R.drawable.ic_menu_preferences,
+                false, () -> startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));
+        addSheetRow(panel, sheet, "弹出输入法选择器", "切换当前键盘", android.R.drawable.ic_menu_more,
+                false, () -> ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showInputMethodPicker());
+        addSheetSection(panel, "键盘外观");
+        addSheetRow(panel, sheet, "选择键盘背景", "使用本地图片装饰键盘", android.R.drawable.ic_menu_gallery,
+                false, () -> showImageSources(true));
+        addSheetRow(panel, sheet, "恢复默认键盘背景", "恢复跟随系统日夜模式的配色", android.R.drawable.ic_menu_revert,
+                false, this::clearKeyboardBackground);
+        addSheetSection(panel, "图库与诊断");
+        addSheetRow(panel, sheet, "添加图片", "导入到当前表情包", android.R.drawable.ic_menu_add,
+                false, () -> showImageSources(false));
+        addSheetRow(panel, sheet, "云端", "上传或下载表情包图片", android.R.drawable.ic_menu_upload,
+                false, () -> startActivity(new Intent(this, CloudActivity.class)));
+        addSheetRow(panel, sheet, "应用内接收诊断", "测试当前输入法提交图片", android.R.drawable.ic_menu_info_details,
+                false, this::showReceiveDiagnostics);
+        sheet.show();
     }
 
     private void showReceiveDiagnostics() {

@@ -1,6 +1,9 @@
 package com.example.myapplication.ime;
 
 import android.content.ClipDescription;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -29,6 +32,7 @@ import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.AbsListView;
+import android.widget.ArrayAdapter;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -37,10 +41,14 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Switch;
 import android.widget.Toast;
+import android.widget.ViewFlipper;
 
+import androidx.core.util.Consumer;
 import androidx.core.view.inputmethod.EditorInfoCompat;
 import androidx.core.view.inputmethod.InputConnectionCompat;
 import androidx.core.view.inputmethod.InputContentInfoCompat;
@@ -69,6 +77,8 @@ public class EmojiInputMethodService extends InputMethodService {
     private static final int CANDIDATE_LIMIT = 15;
     private static final int INPUT_HEIGHT_DP = 312;
     private static final int TOOLBAR_HEIGHT_DP = 46;
+    private static final int CLIPBOARD_PAGE = 3;
+    private static final int REPLY_PAGE = 4;
     private static final int STICKER_ROW_DP = 48;
     private static final String[] SYMBOL_CATEGORY_NAMES = {"常用", "中文", "英文", "特殊"};
     private static final String[][] SYMBOL_CATEGORY_ROWS = {
@@ -110,6 +120,17 @@ public class EmojiInputMethodService extends InputMethodService {
     private boolean englishMode;
     private boolean uppercase;
     private int textPage;
+    private ClipboardHistory clipboardHistory;
+    private ClipboardManager systemClipboard;
+    private ClipboardPanel clipboardPanel;
+    private ReplyPanel replies;
+    private String replyText = "";
+    private String editedReply;
+    private String editedFor;
+    private long editedUntil;
+    private boolean editedReplyBound;
+    private long lastClipTime;
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = this::recordClipboard;
     private int symbolCategory;
     private final StringBuilder pinyinBuffer = new StringBuilder();
     private final List<Choice> fixed = new ArrayList<>();
@@ -152,6 +173,9 @@ public class EmojiInputMethodService extends InputMethodService {
         super.onCreate();
         dictionaryExecutor = Executors.newSingleThreadExecutor();
         catalogExecutor = Executors.newSingleThreadExecutor();
+        clipboardHistory = ClipboardHistory.get(this);
+        systemClipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboardHistory.enabledSince() != 0) systemClipboard.addPrimaryClipChangedListener(clipListener);
         preloadPinyinDictionary();
     }
 
@@ -259,6 +283,11 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void refreshInputMode() {
+        if (!textMode || textPage != REPLY_PAGE) {
+            if (replies != null) replies.cancel();
+            replies = null;
+            replyText = "";
+        }
         if (contentContainer == null) {
             return;
         }
@@ -285,6 +314,7 @@ public class EmojiInputMethodService extends InputMethodService {
         applySurfaceTheme();
         rebuildToolbar();
         enterKey = null;
+        clipboardPanel = null;
         contentContainer.removeAllViews();
         if (textMode) {
             contentContainer.addView(createTextPanel(), new LinearLayout.LayoutParams(
@@ -347,7 +377,7 @@ public class EmojiInputMethodService extends InputMethodService {
         }
         modeSwitch.setBackground(UiSupport.roundedRipple(
                 this,
-                customBackgroundActive ? 0x55000000 : UiSupport.subtleFillColor(this),
+                showsCustomBackground() ? 0x55000000 : UiSupport.subtleFillColor(this),
                 Color.TRANSPARENT, 0, dp(10)));
         LinearLayout.LayoutParams switchParams = new LinearLayout.LayoutParams(dp(44), dp(36));
         switchParams.rightMargin = dp(8);
@@ -357,25 +387,34 @@ public class EmojiInputMethodService extends InputMethodService {
             LinearLayout centerTools = new LinearLayout(this);
             centerTools.setGravity(Gravity.CENTER_VERTICAL);
 
-            idleModeChip = UiSupport.makeButton(this, "", "切换中文或英文输入",
+            idleModeChip = makeQuickChip("", "切换中文或英文输入",
                     view -> toggleLanguage());
-            idleModeChip.setTextSize(12);
-            idleModeChip.setSingleLine(true);
-            idleModeChip.setPadding(dp(12), 0, dp(12), 0);
             LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
-            chipParams.rightMargin = dp(8);
+            chipParams.rightMargin = dp(6);
             centerTools.addView(idleModeChip, chipParams);
 
+            if (allowsLearning(getCurrentInputEditorInfo())) {
+                centerTools.addView(makeQuickChip("剪贴板", "打开剪贴板", view -> openTextPage(CLIPBOARD_PAGE)),
+                        new LinearLayout.LayoutParams(chipParams));
+                centerTools.addView(makeQuickChip("回复", "打开回复建议", view -> openReplies()),
+                        new LinearLayout.LayoutParams(chipParams));
+            }
             centerTools.addView(makeQuickChip("123", "打开数字键盘", view -> openTextPage(2)),
                     new LinearLayout.LayoutParams(chipParams));
-            centerTools.addView(makeQuickChip("# 符号", "打开符号面板", view -> openTextPage(1)),
-                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)));
-            idleBar.addView(centerTools, new LinearLayout.LayoutParams(0, dp(38), 1f));
+            centerTools.addView(makeQuickChip("符", "打开符号面板", view -> openTextPage(1)),
+                    new LinearLayout.LayoutParams(-2, dp(32)));
+            HorizontalScrollView toolsScroll = new HorizontalScrollView(this);
+            toolsScroll.setHorizontalScrollBarEnabled(false);
+            toolsScroll.setHorizontalFadingEdgeEnabled(true);
+            toolsScroll.setFadingEdgeLength(dp(16));
+            toolsScroll.addView(centerTools);
+            idleBar.addView(toolsScroll, new LinearLayout.LayoutParams(0, dp(38), 1f));
         } else {
-            toolbarStatus = label("", 14);
+            toolbarStatus = UiSupport.makeLabel(this, "", 14, toolbarTextColor(),
+                    Gravity.START | Gravity.CENTER_VERTICAL);
+            applyCustomShadow(toolbarStatus);
             toolbarStatus.setTypeface(null, Typeface.BOLD);
-            toolbarStatus.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             toolbarStatus.setSingleLine(true);
             toolbarStatus.setPadding(dp(4), 0, dp(4), 0);
             idleBar.addView(toolbarStatus, new LinearLayout.LayoutParams(0, dp(38), 1f));
@@ -425,12 +464,12 @@ public class EmojiInputMethodService extends InputMethodService {
         Button chip = UiSupport.makeButton(this, text, desc, listener);
         chip.setTextSize(12);
         chip.setSingleLine(true);
-        chip.setPadding(dp(11), 0, dp(11), 0);
-        chip.setTextColor(primaryTextColor());
+        chip.setPadding(dp(10), 0, dp(10), 0);
+        chip.setTextColor(toolbarTextColor());
         chip.setBackground(UiSupport.roundedRipple(
                 this,
-                customBackgroundActive ? 0x55000000 : UiSupport.railColor(this),
-                Color.TRANSPARENT, 0, dp(10)));
+                showsCustomBackground() ? 0x55000000 : UiSupport.railColor(this),
+                Color.TRANSPARENT, 0, dp(16)));
         applyCustomShadow(chip);
         return chip;
     }
@@ -442,15 +481,23 @@ public class EmojiInputMethodService extends InputMethodService {
             View.OnClickListener listener) {
         Button button = UiSupport.makeButton(this, text, description, listener);
         button.setTextSize(textSize);
-        button.setTextColor(primaryTextColor());
+        button.setTextColor(toolbarTextColor());
         button.setBackground(UiSupport.roundedRipple(
                 this, Color.TRANSPARENT, Color.TRANSPARENT, 0, dp(10)));
         applyCustomShadow(button);
         return button;
     }
 
+    private boolean showsCustomBackground() {
+        return customBackgroundActive && textMode && textPage != CLIPBOARD_PAGE && textPage != REPLY_PAGE;
+    }
+
+    private int toolbarTextColor() {
+        return showsCustomBackground() ? Color.WHITE : UiSupport.primaryTextColor(this);
+    }
+
     private void applySurfaceTheme() {
-        boolean showBackground = textMode && customBackgroundActive;
+        boolean showBackground = showsCustomBackground();
         keyboardBackground.setVisibility(showBackground ? View.VISIBLE : View.GONE);
         keyboardSurface.setBackgroundColor(showBackground ? Color.TRANSPARENT : UiSupport.imeSurfaceColor(this));
         toolbar.setBackgroundColor(showBackground ? 0x33000000 : UiSupport.toolbarColor(this));
@@ -459,6 +506,14 @@ public class EmojiInputMethodService extends InputMethodService {
     private void preloadPinyinDictionary() {
         dictionaryExecutor.execute(() -> {
             PinyinDictionary loaded = PinyinDictionary.load(getApplicationContext());
+            try {
+                DomainLexicons.get(this).load();
+            } catch (android.database.sqlite.SQLiteException error) {
+                UiSupport.logFailure(Log.WARN, UiSupport.TAG_IME, "loadLexicons", error, null);
+                mainHandler.post(() -> {
+                    if (!destroyed) UiSupport.toast(this, "领域词库读取失败，可在图库设置中查看词包");
+                });
+            }
             mainHandler.post(() -> {
                 if (destroyed) {
                     return;
@@ -502,12 +557,12 @@ public class EmojiInputMethodService extends InputMethodService {
             Log.w(UiSupport.TAG_IME, "loadKeyboardBackground reason=读取图片失败");
             return;
         }
-        boolean wasActive = customBackgroundActive;
+        boolean wasVisible = showsCustomBackground();
         loadedBackgroundBitmap = bitmap;
         loadedBackgroundVersion = version;
         customBackgroundActive = bitmap != null;
         keyboardBackground.setImageBitmap(bitmap);
-        if (wasActive != customBackgroundActive) {
+        if (wasVisible != showsCustomBackground()) {
             refreshInputMode();
         } else {
             applySurfaceTheme();
@@ -522,16 +577,14 @@ public class EmojiInputMethodService extends InputMethodService {
             modeLabel = "符号面板";
         } else if (textPage == 2) {
             modeLabel = "数字键盘";
-        } else if (englishMode) {
-            modeLabel = uppercase ? "英文 · 大写" : "英文";
-        } else if (uppercase) {
-            modeLabel = "中文 · 大写";
-        } else if (pinyinDictionary == null) {
-            modeLabel = "中文 · 加载中";
-        } else if (pinyinDictionary.isEmpty()) {
-            modeLabel = "中文 · 词库异常";
+        } else if (textPage == CLIPBOARD_PAGE) {
+            modeLabel = "剪贴板";
+        } else if (textPage == REPLY_PAGE) {
+            modeLabel = "回复建议";
+        } else if (!englishMode && pinyinDictionary != null && pinyinDictionary.isEmpty()) {
+            modeLabel = "词库异常";
         } else {
-            modeLabel = "中文拼音";
+            modeLabel = englishMode ? "英文" : "拼音";
         }
 
         if (toolbarStatus != null) {
@@ -545,7 +598,7 @@ public class EmojiInputMethodService extends InputMethodService {
             idleModeChip.setBackground(UiSupport.roundedRipple(
                     this,
                     customBackgroundActive ? 0x66000000 : UiSupport.selectedColor(this),
-                    Color.TRANSPARENT, 0, dp(10)));
+                    Color.TRANSPARENT, 0, dp(16)));
             applyCustomShadow(idleModeChip);
         }
     }
@@ -554,6 +607,8 @@ public class EmojiInputMethodService extends InputMethodService {
     public void onDestroy() {
         stopRepeatingDelete();
         destroyed = true;
+        if (replies != null) replies.cancel();
+        systemClipboard.removePrimaryClipChangedListener(clipListener);
         candidateGeneration++;
         catalogGeneration++;
         backgroundGeneration++;
@@ -694,6 +749,11 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private View createTextPanel() {
+        if (textPage == REPLY_PAGE) { replies = new ReplyPanel(this,replyText); return replies; }
+        if (textPage == CLIPBOARD_PAGE) {
+            clipboardPanel = new ClipboardPanel();
+            return clipboardPanel;
+        }
         if (textPage != 0) {
             return createSpecialPanel();
         }
@@ -940,6 +1000,269 @@ public class EmojiInputMethodService extends InputMethodService {
         commitPinyin();
         textPage = page;
         refreshInputMode();
+    }
+
+    static String replyTarget(EditorInfo editor) {
+        return editor == null ? "" : editor.packageName + "\t" + editor.fieldId;
+    }
+
+    void acceptReplyDraft(String target, String text) {
+        if (destroyed) return;
+        editedReply = text;
+        editedFor = target;
+        editedUntil = android.os.SystemClock.elapsedRealtime() + 60000;
+        editedReplyBound = isInputViewShown() && isDraftTarget(getCurrentInputEditorInfo());
+        mainHandler.postDelayed(() -> {
+            if (android.os.SystemClock.elapsedRealtime() >= editedUntil) editedReply = null;
+        },60000);
+    }
+
+    private boolean isDraftTarget(EditorInfo info) {
+        return info != null && replyTarget(info).equals(editedFor) && android.os.SystemClock.elapsedRealtime() < editedUntil;
+    }
+
+    private void openReplies() {
+        EditorInfo info = getCurrentInputEditorInfo();
+        InputConnection connection = getCurrentInputConnection();
+        if (connection == null) {
+            UiSupport.toast(this, "当前没有可用的输入框");
+            return;
+        }
+        if (!allowsLearning(info)) {
+            UiSupport.toast(this, "当前输入框不支持回复建议");
+            return;
+        }
+        CharSequence selected = connection.getSelectedText(0);
+        if (editedReply != null && isDraftTarget(info)) replyText = editedReply;
+        else if (!TextUtils.isEmpty(selected)) replyText = selected.toString();
+        else {
+            replyText = "";
+            try {
+                ClipData clip = systemClipboard.getPrimaryClip();
+                if (clip != null) {
+                    List<String> texts = ClipboardHistory.plainText(clip);
+                    if (!texts.isEmpty()) replyText = texts.get(0);
+                }
+            } catch (SecurityException error) {
+                UiSupport.logFailure(Log.WARN, UiSupport.TAG_IME,"readReplySource",error,null);
+                UiSupport.toast(this, "无法读取剪贴板，可点「修改」输入参考文字");
+            }
+        }
+        editedReply = null;
+        if (replyText.length() > 2000) replyText = replyText.substring(0,2000);
+        openTextPage(REPLY_PAGE);
+    }
+
+    void closeReplies() { replyText = ""; openTextPage(0); }
+
+    boolean isCurrentReply(ReplyPanel panel, InputConnection editor) {
+        return !destroyed && replies == panel && panel.isAttachedToWindow()
+                && editor == getCurrentInputConnection();
+    }
+
+    private void recordClipboard() {
+        long enabledSince = clipboardHistory.enabledSince();
+        EditorInfo editor = getCurrentInputEditorInfo();
+        if (enabledSince == 0 || (editor != null && !allowsLearning(editor))) return;
+        List<String> values;
+        try {
+            ClipData clip = systemClipboard.getPrimaryClip();
+            if (clip == null) return;
+            if (Build.VERSION.SDK_INT >= 26) {
+                // 系统补充分类时可能再次通知同一次复制。
+                long time = clip.getDescription().getTimestamp();
+                if (time > 0 && (time == lastClipTime || time < enabledSince)) return;
+                lastClipTime = time;
+            }
+            values = ClipboardHistory.plainText(clip);
+        } catch (SecurityException e) {
+            UiSupport.logFailure(Log.WARN, UiSupport.TAG_IME, "readSystemClipboard", e, null);
+            if (isInputViewShown()) UiSupport.toast(this, "系统未允许读取这次复制的文本");
+            return;
+        }
+        if (!values.isEmpty()) {
+            ClipboardPanel panel = clipboardPanel;
+            InputConnection connection = getCurrentInputConnection();
+            clipboardHistory.submit("recordClipboard", () -> clipboardHistory.record(values), ignored -> {
+                if (panel != null && panel.isCurrent()) panel.refresh();
+            }, () -> {
+                if (!destroyed && keyboardSurface != null && keyboardSurface.isShown()
+                        && connection == getCurrentInputConnection()) {
+                    UiSupport.toast(this, "剪贴记录保存失败，请重新复制");
+                }
+            });
+        }
+    }
+
+    private final class ClipboardPanel extends LinearLayout {
+        private final InputConnection connection = getCurrentInputConnection();
+        private final ViewFlipper actions = new ViewFlipper(getContext());
+        private final LinearLayout confirm = new LinearLayout(getContext());
+        private final ArrayAdapter<ClipboardHistory.Entry> entries;
+        private final TextView emptyTitle;
+        private final TextView emptyDetail;
+
+        ClipboardPanel() {
+            super(EmojiInputMethodService.this);
+            setOrientation(VERTICAL);
+            setPadding(dp(8), 0, dp(8), 0);
+            setBackgroundColor(UiSupport.imeSurfaceColor(getContext()));
+
+            LinearLayout normal = new LinearLayout(getContext());
+            normal.setGravity(Gravity.CENTER_VERTICAL);
+            normal.addView(action("返回", "返回文字键盘", false, () -> openTextPage(0)), chipParams(0));
+            Switch capture = new Switch(getContext());
+            capture.setText("自动收录");
+            capture.setTextColor(UiSupport.primaryTextColor(getContext()));
+            capture.setContentDescription("自动收录复制文本");
+            capture.setChecked(clipboardHistory.enabledSince() != 0);
+            capture.setOnCheckedChangeListener((button, checked) -> {
+                clipboardHistory.setEnabled(checked);
+                if (checked) systemClipboard.addPrimaryClipChangedListener(clipListener);
+                else systemClipboard.removePrimaryClipChangedListener(clipListener);
+            });
+            LayoutParams switchParams = new LayoutParams(0, -1, 1);
+            switchParams.leftMargin = dp(10);
+            normal.addView(capture, switchParams);
+            normal.addView(action("清空", "清空剪贴板历史", true, () -> setClipboardConfirmMode(true)), chipParams(8));
+            confirm.setGravity(Gravity.CENTER_VERTICAL);
+            confirm.addView(UiSupport.makeLabel(getContext(), "清空全部本地记录？", 13,
+                    UiSupport.primaryTextColor(getContext()), Gravity.START), new LayoutParams(0, -2, 1));
+            confirm.addView(action("取消", "取消清空", false, () -> setClipboardConfirmMode(false)), chipParams(8));
+            confirm.addView(action("确认清空历史", "确认清空历史", true, this::clearHistory), chipParams(8));
+            actions.addView(normal);
+            actions.addView(confirm);
+            addView(actions, new LayoutParams(-1, dp(44)));
+
+            TextView hint = UiSupport.makeLabel(getContext(), "最近 100 条 · 点按粘贴，长按编辑", 12,
+                    UiSupport.secondaryTextColor(getContext()), Gravity.START);
+            hint.setPadding(0, dp(4), 0, dp(4));
+            addView(hint);
+            FrameLayout body = new FrameLayout(getContext());
+            addView(body, new LayoutParams(-1, 0, 1));
+            ListView list = new ListView(getContext());
+            list.setDivider(new ColorDrawable(Color.TRANSPARENT));
+            list.setDividerHeight(dp(6));
+            list.setPadding(0, 0, 0, dp(8));
+            list.setClipToPadding(false);
+            body.addView(list);
+
+            LinearLayout empty = new LinearLayout(getContext());
+            empty.setOrientation(VERTICAL);
+            UiSupport.styleCard(getContext(), empty);
+            emptyTitle = UiSupport.makeLabel(getContext(), "暂无剪贴记录", 14, UiSupport.primaryTextColor(getContext()), Gravity.CENTER);
+            emptyDetail = UiSupport.makeLabel(getContext(), "", 12, UiSupport.secondaryTextColor(getContext()), Gravity.CENTER);
+            empty.addView(emptyTitle);
+            empty.addView(emptyDetail);
+            body.addView(empty, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+            list.setEmptyView(empty);
+            entries = new ArrayAdapter<ClipboardHistory.Entry>(getContext(), 0) {
+                @Override public View getView(int position, View recycled, ViewGroup parent) {
+                    LinearLayout row = recycled == null ? createRow() : (LinearLayout) recycled;
+                    ClipboardHistory.Entry entry = getItem(position);
+                    row.setTag(entry);
+                    ((TextView) row.getChildAt(0)).setText(entry.preview);
+                    return row;
+                }
+            };
+            list.setAdapter(entries);
+        }
+
+        private Button action(String text, String description, boolean danger, Runnable onClick) {
+            Button button = UiSupport.makeButton(getContext(), text, description, v -> onClick.run());
+            if (danger) UiSupport.styleDangerButton(getContext(), button);
+            else UiSupport.styleSecondaryButton(getContext(), button);
+            return button;
+        }
+
+        private LayoutParams chipParams(int margin) {
+            LayoutParams params = new LayoutParams(-2, dp(36));
+            params.leftMargin = dp(margin);
+            return params;
+        }
+
+        private void setClipboardConfirmMode(boolean showing) {
+            UiSupport.setChildrenEnabled(confirm, true);
+            actions.setDisplayedChild(showing ? 1 : 0);
+        }
+
+        private void clearHistory() {
+            UiSupport.setChildrenEnabled(confirm, false);
+            submit("clearClipboard", clipboardHistory::clear, count -> {
+                setClipboardConfirmMode(false);
+                refresh();
+            }, () -> {
+                setClipboardConfirmMode(false);
+                UiSupport.toast(getContext(), "清空剪贴记录失败，请重试");
+            });
+        }
+
+        private LinearLayout createRow() {
+            LinearLayout row = new LinearLayout(getContext());
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setAddStatesFromChildren(true);
+            row.setPadding(dp(12), dp(9), dp(12), dp(9));
+            row.setBackground(UiSupport.roundedRipple(getContext(), UiSupport.cardColor(getContext()),
+                    UiSupport.dividerColor(getContext()), dp(1), dp(10)));
+            TextView preview = UiSupport.makeLabel(getContext(), "", 14, UiSupport.primaryTextColor(getContext()), Gravity.START);
+            preview.setMaxLines(2);
+            preview.setEllipsize(TextUtils.TruncateAt.END);
+            row.addView(preview, new LayoutParams(0, -2, 1));
+            TextView badge = UiSupport.makeLabel(getContext(), "编辑", 11, UiSupport.secondaryTextColor(getContext()), Gravity.END);
+            badge.setPadding(dp(8), 0, 0, 0);
+            row.addView(badge);
+            row.setOnClickListener(v -> paste((ClipboardHistory.Entry) row.getTag()));
+            row.setOnLongClickListener(v -> {
+                ClipboardHistory.Entry entry = (ClipboardHistory.Entry) row.getTag();
+                startActivity(new Intent(getContext(), ClipboardEditActivity.class).putExtra("id", entry.id)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return true;
+            });
+            row.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            badge.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            preview.setOnClickListener(v -> row.performClick());
+            preview.setOnLongClickListener(v -> row.performLongClick());
+            return row;
+        }
+
+        private void paste(ClipboardHistory.Entry entry) {
+            submit("pasteClipboard", () -> clipboardHistory.text(entry.id), text -> {
+                if (connection != null && text != null && connection.commitText(text, 1)) openTextPage(0);
+                else UiSupport.toast(getContext(), "未能粘贴，请重新选择文本");
+            }, () -> UiSupport.toast(getContext(), "读取剪贴内容失败，请重新点按"));
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            refresh();
+        }
+
+        private boolean isCurrent() {
+            return !destroyed && this == clipboardPanel && isAttachedToWindow() && connection == getCurrentInputConnection();
+        }
+
+        private <T> void submit(String operation, ClipboardHistory.Query<T> query, Consumer<T> done, Runnable failed) {
+            clipboardHistory.submit(operation, query, value -> {
+                if (isCurrent()) done.accept(value);
+            }, () -> {
+                if (isCurrent()) failed.run();
+            });
+        }
+
+        private void refresh() {
+            submit("listClipboard", clipboardHistory::entries, rows -> {
+                emptyTitle.setText("暂无剪贴记录");
+                emptyDetail.setText("开启「自动收录」后，复制的文本会保存在本机");
+                entries.setNotifyOnChange(false);
+                entries.clear();
+                entries.addAll(rows);
+                entries.notifyDataSetChanged();
+            }, () -> {
+                emptyTitle.setText("读取剪贴记录失败");
+                emptyDetail.setText("请重新打开剪贴板重试");
+                UiSupport.toast(getContext(), "读取剪贴记录失败，请重新打开剪贴板");
+            });
+        }
     }
 
     private Button addControlKey(
@@ -1495,7 +1818,7 @@ public class EmojiInputMethodService extends InputMethodService {
         String candidate = withFixedText(choice.text);
         EditorInfo editor = getCurrentInputEditorInfo();
         String lastWord = submitWord(getCurrentInputConnection(), editor, pinyinDictionary,
-                previousWord, spelling, candidate, choice.correction);
+                previousWord, spelling, candidate, choice);
         chooseFirstPending = false;
         if (lastWord == null) {
             previousWord = "";
@@ -1515,10 +1838,10 @@ public class EmojiInputMethodService extends InputMethodService {
 
     /** 宿主拒绝提交返回 null，受限编辑框成功提交时返回空上下文。 */
     static String submitWord(InputConnection connection, EditorInfo editor, PinyinDictionary dictionary,
-            String previous, String spelling, String candidate, PinyinCorrection.Hit correction) {
+            String previous, String spelling, String candidate, Choice choice) {
         if (connection == null || !connection.commitText(candidate, 1)) return null;
-        if (dictionary == null || isPassword(editor)) return "";
-        return dictionary.selected(spelling, candidate, previous, allowsLearning(editor), correction);
+        if (dictionary == null || isPassword(editor) || choice.domainOnly) return "";
+        return dictionary.selected(spelling, candidate, previous, allowsLearning(editor), choice.correction);
     }
 
     private static boolean allowsLearning(EditorInfo editor) {
@@ -1584,6 +1907,15 @@ public class EmojiInputMethodService extends InputMethodService {
     @Override
     public void onStartInput(EditorInfo attribute, boolean restarting) {
         super.onStartInput(attribute, restarting);
+        if (replies != null) {
+            replies.cancel(); replies = null; replyText = "";
+            if (textPage == REPLY_PAGE) textPage = 0;
+        }
+        if (editedReply != null) {
+            // 同一应用的多个编辑器可能共用 fieldId。返回后的草稿只属于首次接收它的输入会话。
+            if (!isDraftTarget(attribute) || (editedReplyBound && !restarting)) editedReply = null;
+            else editedReplyBound = true;
+        }
         stopRepeatingDelete();
         previousWord = "";
         selectionStart = attribute == null ? -1 : Math.min(attribute.initialSelStart, attribute.initialSelEnd);
@@ -1602,6 +1934,9 @@ public class EmojiInputMethodService extends InputMethodService {
 
     @Override
     public void onFinishInputView(boolean finishingInput) {
+        if (replies != null) { replies.cancel(); replies = null; }
+        replyText = "";
+        clipboardPanel = null;
         stopRepeatingDelete();
         previousWord = "";
         resetSpelling();
@@ -1628,6 +1963,7 @@ public class EmojiInputMethodService extends InputMethodService {
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
+        if (textPage == CLIPBOARD_PAGE && !allowsLearning(info)) textPage = 0;
         loadKeyboardBackgroundAsync();
         reloadCatalogAsync();
         refreshInputMode();
@@ -1940,7 +2276,7 @@ public class EmojiInputMethodService extends InputMethodService {
     }
 
     private void applyCustomShadow(TextView view) {
-        if (textMode && customBackgroundActive) {
+        if (showsCustomBackground()) {
             view.setShadowLayer(3f, 0f, 1f, Color.BLACK);
         } else {
             view.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT);

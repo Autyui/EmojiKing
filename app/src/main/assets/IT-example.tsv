@@ -1,0 +1,42 @@
+# THUOCL IT · https://github.com/thunlp/THUOCL
+# Copyright (c) 2018 THUNLP · MIT
+# MIT License
+#
+# Copyright (c) 2018 THUNLP
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+回调函数	hui diao han shu	21075
+线程池	xian cheng chi	16470
+字节码	zi jie ma	15874
+死锁	si suo	14436
+反序列化	fan xu lie hua	11022
+依赖注入	yi lai zhu ru	10977
+垃圾回收器	la ji hui shou qi	10223
+虚拟地址	xu ni di zhi	9427
+对象存储	dui xiang cun chu	8385
+读写锁	du xie suo	6369
+二叉搜索树	er cha sou suo shu	6181
+分布式事务	fen bu shi shi wu	5803
+强连通分量	qiang lian tong fen liang	4651
+一致性哈希	yi zhi xing ha xi	3686
+写时复制	xie shi fu zhi	3614
+索引优化	suo yin you hua	3079
+幂等性	mi deng xing	3007
+哈希冲突	ha xi chong tu	2634
+布隆过滤器	bu long guo lv qi	2302

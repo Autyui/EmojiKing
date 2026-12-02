@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 
 /** 在现有完整拼音索引中查一次编辑的候选，保留至多八个不同词面。 */
 final class PinyinCorrection {
@@ -20,11 +21,11 @@ final class PinyinCorrection {
         if (c == 0) c = a.text.compareTo(b.text);
         return c == 0 ? a.reading.compareTo(b.reading) : c;
     };
-    private final Map<String, List<PinyinDictionary.Entry>> words;
+    private final NavigableMap<String, List<PinyinDictionary.Entry>> words;
     private float[] weights = {0, 1, 0, 0, 0, 2, 0, 0, 1, -2};
     float threshold = 0;
 
-    PinyinCorrection(Map<String, List<PinyinDictionary.Entry>> words) {
+    PinyinCorrection(NavigableMap<String, List<PinyinDictionary.Entry>> words) {
         this.words = words;
     }
 
@@ -105,7 +106,31 @@ final class PinyinCorrection {
             }
             edit.deleteCharAt(i);
         }
+        if (completePrefix && best.isEmpty()) {
+            double strongestCompletion = 0;
+            for (Map.Entry<String, List<PinyinDictionary.Entry>> group : words.tailMap(key, true).entrySet()) {
+                if (!group.getKey().startsWith(key)) break;
+                strongestCompletion = Math.max(strongestCompletion, group.getValue().get(0).logFrequency);
+            }
+            addMissing(best, key, following, 1, key.length());
+            // 前缀也是正常输入。内部补字需有足够的词频或前词搭配支持。
+            double minimum = strongestCompletion + 2 + Math.log(3);
+            while (!best.isEmpty() && best.get(best.size() - 1).score < minimum) best.remove(best.size() - 1);
+        }
         return best;
+    }
+
+    void addMissing(List<Hit> best, String key, List<String> following, int start, int end) {
+        StringBuilder edit = new StringBuilder(key);
+        for (int i = start; i < end; i++) {
+            edit.insert(i, 'a');
+            for (char c = 'a'; c <= 'z'; c++) {
+                edit.setCharAt(i, c);
+                offer(best, edit, key, i, MISSING, '-', c,
+                        i > 0 && c == key.charAt(i-1) || i < key.length() && c == key.charAt(i), following);
+            }
+            edit.deleteCharAt(i);
+        }
     }
 
     private void offer(List<Hit> best, StringBuilder edit, String key, int pos, int op,

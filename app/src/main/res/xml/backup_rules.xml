@@ -8,6 +8,8 @@
 <full-backup-content>
     <exclude domain="file" path="keyboard-theme/" />
     <exclude domain="sharedpref" path="pinyin_usage.xml" />
+    <exclude domain="sharedpref" path="ime_clipboard.xml" />
+    <exclude domain="sharedpref" path="reply_service.xml" />
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

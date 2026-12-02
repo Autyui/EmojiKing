@@ -64,39 +64,13 @@ public final class CloudActivity extends AppCompatActivity {
         page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(UiSupport.surfaceColor(this));
 
-        LinearLayout topBar = new LinearLayout(this);
-        topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(UiSupport.toolbarColor(this));
-        topBar.setPadding(dp(10), dp(8), dp(12), dp(8));
-
-        Button backBtn = UiSupport.makeButton(this, "← 返回", "返回图库", view -> finish());
-        backBtn.setTextSize(13);
-        backBtn.setTextColor(UiSupport.primaryTextColor(this));
-        backBtn.setBackground(UiSupport.roundedRipple(
-                this, UiSupport.subtleFillColor(this), Color.TRANSPARENT, 0, dp(16)));
-        topBar.addView(backBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-
-        TextView title = UiSupport.makeLabel(
-                this, "云端同步", 17, UiSupport.primaryTextColor(this), Gravity.CENTER);
-        title.setTypeface(null, Typeface.BOLD);
-        topBar.addView(title, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
         Button configBtn = UiSupport.makeButton(this, "修改地址", "修改云端地址",
                 view -> showAddressDialog());
         configBtn.setTextSize(12);
         configBtn.setTextColor(UiSupport.selectedTextColor(this));
         configBtn.setBackground(UiSupport.roundedRipple(
                 this, UiSupport.selectedColor(this), Color.TRANSPARENT, 0, dp(16)));
-        topBar.addView(configBtn, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(34)));
-        page.addView(topBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
-
-        page.addView(UiSupport.makeDivider(this), new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1))));
+        page.addView(UiSupport.buildTopBar(this, "云端同步", "返回图库", this::finish, configBtn));
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);

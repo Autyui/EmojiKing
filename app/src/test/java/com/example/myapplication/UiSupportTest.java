@@ -32,6 +32,8 @@ public class UiSupportTest {
                 new IllegalStateException("limit")));
         assertEquals("读写失败", UiSupport.classifyFailure(
                 new IOException("disk")));
+        assertEquals("读写失败", UiSupport.classifyFailure(
+                new android.database.sqlite.SQLiteFullException()));
     }
 
     @Test

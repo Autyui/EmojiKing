@@ -23,7 +23,7 @@ FIXED = [("swap", "xieixe", "谢谢", "xiexie"), ("swap", "weixni", "微信", "w
 SEED = 6135
 
 
-def samples(label_groups):
+def samples(label_groups, holdout=False):
     rng = random.Random(SEED)
     words = defaultdict(list)
     readings = defaultdict(set)
@@ -42,7 +42,7 @@ def samples(label_groups):
     rng.shuffle(keys)
     reserved = {r for _, _, _, r in FIXED}
     locations = {c: (i + .4 * j, j) for j, row in enumerate(ROWS) for i, c in enumerate(row)}
-    for index, key in enumerate(keys[:5200]):
+    for index, key in enumerate(keys[:6000 if holdout else 5200]):
         if key in reserved:
             continue
         entries = [entry for entry in words[key] if len(readings[entry[1]]) == 1]
@@ -79,8 +79,12 @@ def samples(label_groups):
             if split == "test" or (split == "val" and "train" in annotated_folds):
                 raise ValueError("Annotation would expose a held-out synthetic word or reading")
             continue
+        if holdout and index < 5200:
+            continue
         yield split, op, wrong, word, prev
         yield split, kind, good, "", prev
+    if holdout:
+        return
     for op, raw, target, _ in FIXED:
         yield "fixed", op, raw, target, ""
 
@@ -91,7 +95,7 @@ def export(jdk, sdk, samples_path, output, *models):
     cls = output.parent / "classes"
     cls.mkdir(exist_ok=True)
     subprocess.run([jdk/"bin/javac", "-encoding", "UTF-8", "-cp", jar, "-d", cls,
-                    SRC/"PinyinCorrection.java", SRC/"PinyinDictionary.java",
+                    SRC/"PinyinCorrection.java", SRC/"PinyinDictionary.java", SRC/"DomainLexicons.java",
                     Path("tools/pinyin/CorrectionStudy.java"),
                     Path("app/src/androidTest/java/com/example/myapplication/ime/QuantizedCorrection.java")],
                    check=True)
@@ -289,14 +293,17 @@ def main():
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--labels", type=Path, help=annotated.__doc__)
     parser.add_argument("--replay", type=Path, help="Write the frozen synthetic TSV and evaluate packaged weights without training.")
+    parser.add_argument("--holdout", action="store_true", help="Replay the next 800 disjoint readings after the frozen set.")
     parser.add_argument("--output", type=Path, default=Path("build/pinyin-models"))
     args = parser.parse_args()
+    if args.holdout and not args.replay:
+        parser.error("--holdout requires --replay")
     if args.replay:
         if args.labels:
             parser.error("--replay uses the frozen synthetic set; use --labels for training and real-case evaluation")
         args.replay.parent.mkdir(parents=True, exist_ok=True)
         with args.replay.open("w", encoding="utf8", newline="\n") as frozen:
-            for row in samples({}):
+            for row in samples({}, holdout=args.holdout):
                 if row[0] == "test":
                     frozen.write("\t".join(row) + "\n")
         with tempfile.TemporaryDirectory() as directory:

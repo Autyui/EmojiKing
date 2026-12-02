@@ -161,6 +161,13 @@ final class PinyinDictionary {
         return words.isEmpty();
     }
 
+    boolean hasSound(String sound) {
+        if (sound.isEmpty() || root.children == null) return false;
+        List<Node> group = root.children.get(sound.charAt(0));
+        if (group != null) for (Node node : group) if (node.syllable.equals(sound)) return true;
+        return false;
+    }
+
     synchronized List<String> query(String pinyin, int limit) {
         if (limit <= 0) {
             return Collections.emptyList();
@@ -177,15 +184,13 @@ final class PinyinDictionary {
         final String spelling;
         final String text;
         final PinyinCorrection.Hit correction;
+        final boolean domainOnly;
 
-        Choice(String spelling, String text) {
-            this(spelling, text, null);
-        }
-
-        Choice(String spelling, String text, PinyinCorrection.Hit correction) {
+        Choice(String spelling, String text, PinyinCorrection.Hit correction, boolean domainOnly) {
             this.spelling = spelling;
             this.text = text;
             this.correction = correction;
+            this.domainOnly = domainOnly;
         }
 
         String label() {
@@ -198,6 +203,7 @@ final class PinyinDictionary {
         final Map<String, List<String>> groups = new LinkedHashMap<>();
         final List<Choice> suggestions = new ArrayList<>(2);
         List<String> originalWords = Collections.emptyList();
+        private List<String> domainGroup;
         private int insertAt;
 
         @Override public int size() {
@@ -241,7 +247,11 @@ final class PinyinDictionary {
         private Choice original(int index) {
             for (Map.Entry<String, List<String>> group : groups.entrySet()) {
                 List<String> words = group.getValue();
-                if (index < words.size()) return new Choice(group.getKey(), words.get(index));
+                if (index < words.size()) {
+                    String text = words.get(index);
+                    boolean domainOnly = words == domainGroup && !originalWords.contains(text);
+                    return new Choice(group.getKey(), text, null, domainOnly);
+                }
                 index -= words.size();
             }
             throw new IndexOutOfBoundsException();
@@ -254,6 +264,38 @@ final class PinyinDictionary {
 
     synchronized Candidates choices(String key, String previous, boolean personal,
             boolean correct) {
+        Candidates result = publicChoices(key, previous, personal, correct);
+        DomainLexicons.Index domain = DomainLexicons.active;
+        if (!personal || domain.words.isEmpty()) return result;
+        List<Entry> terms = domain.words.get(key);
+        if (terms != null) {
+            LinkedHashSet<String> merged = new LinkedHashSet<>();
+            List<String> ordinary = result.groups.get(key);
+            if (!ordinary.isEmpty() && (words.containsKey(key) || initials.containsKey(key)
+                    || recent.contains(key + '\t' + ordinary.get(0)))) merged.add(ordinary.get(0));
+            append(merged, terms);
+            merged.addAll(ordinary);
+            result.domainGroup = new ArrayList<>(merged);
+            result.groups.put(key, result.domainGroup);
+            result.suggestions.clear();
+        } else if (correct && key.length() >= 4 && key.length() <= 16 && !words.containsKey(key) && !initials.containsKey(key)) {
+            List<PinyinCorrection.Hit> candidates = new ArrayList<>();
+            domain.correction.addMissing(candidates, key, following(previous, true), 0, key.length() + 1);
+            for (PinyinCorrection.Hit hit : candidates) {
+                if (result.groups.get(key).contains(hit.text)) continue;
+                boolean duplicate = false;
+                for (Choice choice : result.suggestions) if (choice.text.equals(hit.text)) duplicate = true;
+                if (duplicate) continue;
+                result.insertAt = result.defaultChoice() == null ? 0 : 1;
+                result.suggestions.add(0, new Choice(key, hit.text, hit, true));
+                if (result.suggestions.size() > 2) result.suggestions.remove(2);
+                break;
+            }
+        }
+        return result;
+    }
+
+    private Candidates publicChoices(String key, String previous, boolean personal, boolean correct) {
         Candidates result = originalChoices(key, previous, personal);
         PinyinCorrection.Ranker model = ranker;
         if (!correct || model == null) return result;
@@ -275,7 +317,7 @@ final class PinyinDictionary {
         for (PinyinCorrection.Hit hit : hits) {
             if (hit.score < correction.threshold) break;
             if (result.groups.get(key).contains(hit.text)) continue;
-            result.suggestions.add(new Choice(key, hit.text, hit));
+            result.suggestions.add(new Choice(key, hit.text, hit, false));
             if (result.suggestions.size() == 2) break;
         }
         return result;
